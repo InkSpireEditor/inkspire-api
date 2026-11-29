@@ -206,6 +206,19 @@ class GenerationOptions:
         return dataclasses.replace(self, **given)
 
 
+@dataclasses.dataclass(frozen=True)
+class PromptMeasure:
+    """What an Ollama model reports about a prompt it was given.
+
+    `context_window` is the window the model was loaded with, `None` where Ollama's
+    process listing does not say.
+    """
+
+    prompt_tokens: int
+    cached_tokens: int
+    context_window: int | None
+
+
 class LLMService:
     def __init__(
         self,
@@ -459,6 +472,59 @@ class LLMService:
             raise
         finally:
             self._record(model, url, payload, started, answer, failure)
+
+    async def measure(
+        self,
+        model: str,
+        rendered: str,
+        *,
+        tags: Collection[str],
+        options: GenerationOptions | None = None,
+    ) -> PromptMeasure:
+        """The token count Ollama gives `rendered`, and the context window it loaded
+        `model` with: one request that writes a single token, so the model is loaded and
+        reads the whole prompt. Ollama has no endpoint that counts tokens without
+        running the model.
+
+        Only a provider on the `ollama` protocol reports either number.
+
+        Raises `LLMError` for any other protocol, an unreachable provider or an answer
+        without a token count, `UnknownModel` and `RefusedProvider` as `stream` does.
+        """
+        self.check_allowed(model, tags)
+        config, name = self.parse_model(model)
+        if config.protocol is not Protocol.ollama:
+            raise LLMError("Only a provider on the ollama protocol reports token counts.")
+        resolved = options if options is not None else self.defaults
+        payload = self._chat_payload(
+            name, rendered, native=True, options=resolved, stream=False, max_output_tokens=1
+        )
+        base = config.url.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.post(f"{base}/api/chat", headers=headers(config), json=payload)
+                await _raise_for_status(response)
+                answer = response.json()
+                loaded = await client.get(f"{base}/api/ps", headers=headers(config))
+        except httpx.HTTPError as error:
+            raise LLMError(f"Provider is unreachable: {error}") from error
+        except json.JSONDecodeError as error:
+            raise LLMError(f"Provider answered something that is not JSON: {error}") from error
+        tokens = answer.get("prompt_eval_count")
+        if not isinstance(tokens, int):
+            raise LLMError("The provider's answer has no prompt_eval_count.")
+        cached = answer.get("prompt_eval_cached_count")
+        window = None
+        if loaded.status_code == 200:
+            try:
+                entries = loaded.json().get("models", [])
+            except (json.JSONDecodeError, AttributeError):
+                entries = []
+            for entry in entries:
+                if isinstance(entry, dict) and name in (entry.get("name"), entry.get("model")):
+                    value = entry.get("context_length")
+                    window = value if isinstance(value, int) else None
+        return PromptMeasure(tokens, cached if isinstance(cached, int) else 0, window)
 
     def _record(
         self,

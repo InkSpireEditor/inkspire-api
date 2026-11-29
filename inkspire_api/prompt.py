@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 
 import jinja2
 
@@ -577,3 +578,199 @@ def render(context: PromptContext) -> str:
     `context.selection` present or absent chooses between showing the passage and the
     bare `[REPLACE THIS]` marker."""
     return JINJA.get_template(PROMPT_TEMPLATE).render(ctx=context)
+
+
+#: Characters per token assumed where no tokenizer is available to ask -- the same
+#: assumption `INKSPIRE_LLM_PROMPT_BUDGET` rests on (`docs/prompt.md`).
+CHARS_PER_TOKEN = 4
+
+OK, WARN, FAIL = "OK", "WARN", "FAIL"
+
+#: A writer's note to themselves inside the prose, such as `【TODO: ...】`. Nothing in
+#: the prompt marks it as one, so the model reads it as part of the story.
+NOTE = re.compile(r"【[^】]*】")
+
+#: A section fence of an `.ink` file at the start of a line.
+FENCE = re.compile(r"^={5} ink:", re.MULTILINE)
+
+
+@dataclasses.dataclass(frozen=True)
+class SectionRow:
+    """One part of a rendered prompt: where it starts and ends, and how big it is."""
+
+    name: str
+    characters: int
+    head: str
+    tail: str
+
+    @property
+    def tokens(self) -> int:
+        """An estimate (`CHARS_PER_TOKEN`), not what the model's tokenizer would count."""
+        return math.ceil(self.characters / CHARS_PER_TOKEN)
+
+
+@dataclasses.dataclass(frozen=True)
+class Check:
+    level: str
+    name: str
+    detail: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PromptReport:
+    """A rendered prompt with what it is made of and what was checked about it."""
+
+    rendered: str
+    shape: str
+    rows: list[SectionRow]
+    checks: list[Check]
+    #: Characters `trim_to_tail` cut from the start of the text before the caret, and
+    #: `trim_to_head` from the end of the text after it.
+    dropped_before: int
+    dropped_after: int
+
+    @property
+    def failed(self) -> bool:
+        return any(check.level == FAIL for check in self.checks)
+
+
+def shape_of(context: PromptContext) -> str:
+    """Which of the three templates `render` picks for `context`."""
+    if context.selection_words is not None:
+        return "rewrite"
+    return "fill-in-the-middle" if context.suffix else "continuation"
+
+
+#: How much of each end of a section a report quotes.
+EXCERPT = 40
+
+
+def _row(name: str, text: str) -> SectionRow:
+    return SectionRow(name, len(text), text[:EXCERPT], text[-EXCERPT:])
+
+
+def inspect_prompt(
+    body: str,
+    *,
+    budget: int,
+    cursor: Cursor | None = None,
+    selection: CursorRange | None = None,
+    prefix_share: float = 0.75,
+    send_selection: bool = False,
+    synopsis: str = "",
+    summary: str = "",
+    instruction: str = "",
+    stored_dropped_chars: int | None = None,
+) -> PromptReport:
+    """`assemble` and `render` for the same arguments, plus what the prompt is made of
+    and checks that no part of it was cut or damaged on the way.
+
+    `stored_dropped_chars` is the `dropped_chars` the file's stored summary was written
+    for (`context_summary.ContextSummary`), `None` where there is no stored summary.
+    The sides are split a second time here, with `_resolve_sides`, to see the text
+    `assemble` trimmed from.
+    """
+    context = assemble(
+        body,
+        budget=budget,
+        cursor=cursor,
+        selection=selection,
+        prefix_share=prefix_share,
+        send_selection=send_selection,
+        synopsis=synopsis,
+        summary=summary,
+        instruction=instruction,
+    )
+    rendered = render(context)
+    shape = shape_of(context)
+
+    paragraphs, separators = provenance.split_paragraphs(body)
+    prefix_side, suffix_side, passage = _resolve_sides(paragraphs, separators, _anchor(cursor, selection))
+    whole_before = provenance.join_paragraphs(*prefix_side)
+    whole_after = provenance.join_paragraphs(*suffix_side)
+
+    checks: list[Check] = []
+
+    # Each section's own text, found in the rendered prompt in template order.
+    ordered = [
+        ("synopsis", context.synopsis),
+        ("summary", context.summary),
+        ("writer's instruction", context.instruction),
+        ("text before", context.prefix),
+        ("selection", context.selection or ""),
+        ("text after", context.suffix),
+    ]
+    spans: list[tuple[str, int, int]] = []
+    position = 0
+    missing: list[str] = []
+    for name, text in ordered:
+        if not text:
+            continue
+        found = rendered.find(text, position)
+        if found < 0:
+            missing.append(name)
+            continue
+        spans.append((name, found, found + len(text)))
+        position = found + len(text)
+    if missing:
+        checks.append(Check(FAIL, "sections", f"not found verbatim, in template order: {', '.join(missing)}"))
+    else:
+        checks.append(Check(OK, "sections", f"{len(spans)} sections found verbatim in the prompt, in template order"))
+
+    rules_start = spans[0][2] if spans and spans[0][0] == "synopsis" else 0
+    after_rules = next((span for span in spans if span[0] != "synopsis"), None)
+    rules_end = after_rules[1] if after_rules else len(rendered)
+    rows = [_row(name, rendered[start:end]) for name, start, end in spans if name == "synopsis"]
+    rows.append(_row("rules", rendered[rules_start:rules_end]))
+    rows += [_row(name, rendered[start:end]) for name, start, end in spans if name != "synopsis"]
+
+    # What was kept of the text on either side of the caret.
+    dropped_before = len(whole_before) - len(context.prefix)
+    dropped_after = len(whole_after) - len(context.suffix)
+    if not whole_before.endswith(context.prefix):
+        checks.append(Check(FAIL, "text before", "is not the end of the body's text before the caret"))
+    elif dropped_before:
+        checks.append(Check(WARN, "text before", f"trimmed: the first {dropped_before} of {len(whole_before)} characters are not sent"))
+    else:
+        checks.append(Check(OK, "text before", f"all {len(whole_before)} characters sent"))
+    if not whole_after.startswith(context.suffix):
+        checks.append(Check(FAIL, "text after", "is not the start of the body's text after the caret"))
+    elif dropped_after:
+        checks.append(Check(WARN, "text after", f"trimmed: the last {dropped_after} of {len(whole_after)} characters are not sent"))
+    elif whole_after:
+        checks.append(Check(OK, "text after", f"all {len(whole_after)} characters sent"))
+    if whole_before + (passage or "") + whole_after != body:
+        checks.append(Check(FAIL, "split", "text before, selection and text after do not rebuild the body"))
+    else:
+        checks.append(Check(OK, "split", "text before, selection and text after rebuild the body exactly"))
+
+    # The stored summary stands in for text the trim cut from the start.
+    if not dropped_before:
+        checks.append(Check(OK, "summary", "nothing trimmed from the start, so no summary is sent"))
+    elif not context.summary:
+        checks.append(Check(WARN, "summary", f"{dropped_before} characters are trimmed and there is no stored summary of them"))
+    elif stored_dropped_chars is not None and stored_dropped_chars != dropped_before:
+        checks.append(Check(WARN, "summary", f"written for {stored_dropped_chars} dropped characters; this request drops {dropped_before}"))
+    else:
+        checks.append(Check(OK, "summary", f"sent, and written for the {dropped_before} characters this request drops"))
+
+    if FENCE.search(rendered):
+        checks.append(Check(FAIL, "file sections", "a line starting with '===== ink:' is in the prompt"))
+    else:
+        checks.append(Check(OK, "file sections", "no '===== ink:' line in the prompt"))
+
+    for name, text in (("text before", context.prefix), ("selection", context.selection or ""), ("text after", context.suffix)):
+        notes = len(NOTE.findall(text))
+        if notes:
+            checks.append(Check(WARN, "notes", f"{notes} 【...】 note(s) in the {name}, sent as prose"))
+
+    if shape == "continuation" and rendered[-1:].isspace():
+        checks.append(Check(WARN, "ending", f"the prompt ends on whitespace ({rendered[-2:]!r}); Google's gemma4 chat template trims the user message"))
+
+    if body.strip() and not context.prefix and shape != "rewrite":
+        checks.append(Check(WARN, "text before", "empty although the body is not"))
+
+    prose = len(context.prefix) + len(context.suffix) + len(context.selection or "")
+    checks.append(Check(OK if prose <= budget else FAIL, "budget", f"{prose} characters of prose, budget {budget}"))
+
+    return PromptReport(rendered, shape, rows, checks, dropped_before, dropped_after)

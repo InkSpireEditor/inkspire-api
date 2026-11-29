@@ -1853,3 +1853,173 @@ def test_generated_without_provenance_is_refused(maintenance, story_repo) -> Non
 
     assert result.exit_code != 0
     assert "--provenance" in result.output
+
+
+# --- generate FILE, --before and --dry-run -------------------------------------
+
+
+def write_story(tmp_path: Path, *, paragraphs: int = 3, summary: bool = False) -> Path:
+    """A story directory with one chapter, built from placeholder prose, and its path."""
+    story = tmp_path / "a-story"
+    (story / "chapters").mkdir(parents=True)
+    (story / "story.yaml").write_text(
+        "title: A story\nsynopsis: Foo and Bar wait at doors.\nchapters: []\n", encoding="utf-8"
+    )
+    prose = "\n\n".join(f"Foo opened door {n}. Bar waited and said nothing." * 12 for n in range(paragraphs))
+    stored = "===== ink:context_summary\ndropped_chars: 1\nsummary: Foo met Bar.\n" if summary else ""
+    chapter = story / "chapters" / "1-doors.ink"
+    chapter.write_text(
+        "===== ink:meta\ntitle: Doors\n===== ink:body\n"
+        + prose
+        + "\n\n【TODO: Bar arrives.】\n===== ink:provenance\n\"abc\": [[0, 5, \"gen\"]]\n"
+        + stored,
+        encoding="utf-8",
+    )
+    return chapter
+
+
+def never(request):  # pragma: no cover - must not be reached
+    raise AssertionError("no request should be made")
+
+
+def test_a_piped_ink_file_sends_its_body_and_not_its_other_sections(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, seen = ask(never, "generate", "-m", "p/model", "--show-prompt", stdin=chapter.read_text(encoding="utf-8"))
+    assert result.exit_code == 0, result.output
+    assert "===== ink:" not in result.stdout
+    assert "Foo opened door 0." in result.stdout
+    assert seen == []
+
+
+def test_a_chapter_file_sends_its_storys_synopsis_and_none_for_other_files(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--show-prompt")
+    assert result.stdout.startswith("Foo and Bar wait at doors.\n\n")
+
+    elsewhere = tmp_path / "loose.ink"
+    elsewhere.write_text(chapter.read_text(encoding="utf-8"), encoding="utf-8")
+    result, _ = ask(never, "generate", str(elsewhere), "--show-prompt")
+    assert "Foo and Bar wait at doors." not in result.stdout
+
+
+def test_an_explicit_synopsis_wins_over_the_storys(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--show-prompt", "--synopsis", "Mine.")
+    assert result.stdout.startswith("Mine.\n\n")
+
+
+def test_before_puts_the_caret_ahead_of_the_text(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--before", "【TODO", "--show-prompt")
+    assert result.exit_code == 0, result.output
+    assert "Text after:\n【TODO: Bar arrives.】" in result.stdout
+    assert "Text before:\n" in result.stdout
+
+
+def test_before_fails_when_the_text_is_absent(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--before", "nowhere in it", "--show-prompt")
+    assert result.exit_code == 1
+    assert "does not occur" in result.output
+
+
+def test_before_warns_when_the_text_occurs_more_than_once(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--before", "Foo opened", "--show-prompt")
+    assert result.exit_code == 0
+    assert "occurs" in result.stderr and "times" in result.stderr
+
+
+def test_before_cannot_be_combined_with_a_cursor(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--before", "Foo", "--cursor", "3", "--show-prompt")
+    assert result.exit_code == 1
+
+
+def test_a_dry_run_prints_the_prompt_and_reports_on_stderr(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path, summary=True)
+    result, seen = ask(never, "generate", str(chapter), "--before", "【TODO", "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert "Text before:" in result.stdout
+    assert "== sections" not in result.stdout
+    for heading in ("== request", "== sections", "== checks"):
+        assert heading in result.stderr
+    assert "shape: fill-in-the-middle" in result.stderr
+    assert "notes: 1" in result.stderr
+    assert seen == []
+
+
+def test_a_dry_run_needs_no_model(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter), "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert "model: none given" in result.stderr
+
+
+def test_a_real_generation_still_needs_a_model(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, _ = ask(never, "generate", str(chapter))
+    assert result.exit_code == 1
+    assert "--model is required" in result.output
+
+
+def test_a_stored_summary_reaches_a_generation_when_the_prefix_is_trimmed(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path, paragraphs=40, summary=True)
+    _, seen = ask(
+        lambda request: httpx.Response(200, text=sse_body(delta("x"))),
+        "generate",
+        str(chapter),
+        "-m",
+        "p/model",
+    )
+    assert "Foo met Bar." in seen[0]["messages"][0]["content"]
+
+
+def test_count_tokens_reads_the_models_own_numbers(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+
+    def handler(request):
+        if request.url.path == "/api/ps":
+            return httpx.Response(
+                200, json={"models": [{"name": "model", "model": "model", "context_length": 8192}]}
+            )
+        return httpx.Response(
+            200, json={"message": {"content": "x"}, "done": True, "prompt_eval_count": 1234}
+        )
+
+    result, seen = ask(
+        handler, "generate", str(chapter), "-m", "p/model", "--dry-run", "--count-tokens", protocol="ollama"
+    )
+    assert result.exit_code == 0, result.output
+    assert "prompt tokens: 1234" in result.stderr
+    assert "context window: 8192" in result.stderr
+    assert seen[0]["options"]["num_predict"] == 1
+
+
+def test_count_tokens_fails_when_the_prompt_fills_the_window(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+
+    def handler(request):
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "model", "context_length": 1000}]})
+        return httpx.Response(200, json={"done": True, "prompt_eval_count": 1000})
+
+    result, _ = ask(
+        handler, "generate", str(chapter), "-m", "p/model", "--dry-run", "--count-tokens", protocol="ollama"
+    )
+    assert result.exit_code == 1
+    assert "FAIL" in result.stderr
+
+
+def test_count_tokens_is_refused_on_a_chat_completions_provider(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    result, seen = ask(never, "generate", str(chapter), "-m", "p/model", "--dry-run", "--count-tokens")
+    assert result.exit_code == 1
+    assert "ollama protocol" in result.output
+    assert seen == []
+
+
+def test_count_tokens_needs_a_dry_run_and_a_model(ask, tmp_path) -> None:
+    chapter = write_story(tmp_path)
+    assert ask(never, "generate", str(chapter), "-m", "p/model", "--count-tokens")[0].exit_code == 1
+    assert ask(never, "generate", str(chapter), "--dry-run", "--count-tokens")[0].exit_code == 1

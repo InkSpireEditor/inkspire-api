@@ -63,11 +63,11 @@ from . import (
 )
 from .db import get_sessionmaker
 from .fs import StorageError, write_atomically
-from .llm import LLMError, LLMService, RefusedProvider, UnknownModel
+from .llm import GenerationOptions, LLMError, LLMService, PromptMeasure, RefusedProvider, UnknownModel
 from .models import MAX_EMAIL_LENGTH, RefreshToken, User, utcnow
 from .security import hash_password
 from .settings import SecretNotConfigured, Settings, get_settings
-from .storage import CHAPTER_SUFFIX, Scanner
+from .storage import CHAPTER_SUFFIX, CHAPTERS, MANIFEST, Scanner, read_manifest
 
 #: Bytes of randomness behind a generated password. Hex-encoded, so 24 characters.
 GENERATED_PASSWORD_BYTES = 12
@@ -357,9 +357,26 @@ def list_models() -> None:
 
 @llm_app.command("generate")
 def generate(
+    file: Annotated[
+        Path | None,
+        typer.Argument(
+            exists=True,
+            dir_okay=False,
+            help=(
+                "An .ink file to continue, read as the API reads it: its body, plus its "
+                "story's synopsis and its stored context summary. Left out, standard "
+                "input is read instead."
+            ),
+        ),
+    ] = None,
     model: Annotated[
-        str, typer.Option("--model", "-m", help="Model to generate with, as listed by `llm models`.")
-    ],
+        str | None,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Model to generate with, as listed by `llm models`. Not needed for --show-prompt or --dry-run.",
+        ),
+    ] = None,
     *,
     think: Annotated[
         bool | None,
@@ -375,15 +392,48 @@ def generate(
         bool,
         typer.Option("--show-prompt", help="Print the rendered prompt and generate nothing."),
     ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help=(
+                "Print the rendered prompt on standard output and, on standard error, "
+                "what it is made of, what would be sent with it, and checks that no part "
+                "of it was cut or damaged. Generates nothing. Exits 1 if a check fails."
+            ),
+        ),
+    ] = False,
+    count_tokens: Annotated[
+        bool,
+        typer.Option(
+            "--count-tokens",
+            help=(
+                "With --dry-run and --model, on an ollama provider: send the prompt "
+                "with a one-token answer, to read the model's own token count and the "
+                "context window it loaded with. This loads the model."
+            ),
+        ),
+    ] = False,
     cursor: Annotated[
         int | None,
         typer.Option(
             "--cursor",
             help=(
-                "A flat character offset into standard input, marking where the "
+                "A flat character offset into the body, marking where the "
                 "caret is -- generates a fill-in-the-middle prompt instead of a "
                 "continuation. Left unset, generation continues at the end. Not "
-                "combinable with --select."
+                "combinable with --select or --before."
+            ),
+        ),
+    ] = None,
+    before: Annotated[
+        str | None,
+        typer.Option(
+            "--before",
+            help=(
+                "Put the caret just before the first place this text occurs in the "
+                "body. Fails if it does not occur, and says so if it occurs more than "
+                "once. Not combinable with --cursor or --select."
             ),
         ),
     ] = None,
@@ -392,9 +442,9 @@ def generate(
         typer.Option(
             "--select",
             help=(
-                "Two flat character offsets into standard input, as START:END, "
+                "Two flat character offsets into the body, as START:END, "
                 "marking a passage to rewrite instead of continuing or filling in. "
-                "Not combinable with --cursor."
+                "Not combinable with --cursor or --before."
             ),
         ),
     ] = None,
@@ -433,58 +483,168 @@ def generate(
         ),
     ] = "",
 ) -> None:
-    """Continue the text read from standard input, printing chunks as they arrive.
+    """Continue the text read from FILE or standard input, printing chunks as they arrive.
 
         inkspire llm generate -m local-ollama/llama3 < chapter.ink
+        inkspire llm generate chapter.ink --before "Text to stop at" --dry-run
 
     The text is wrapped in the same prompt the API sends, so what a model does here is
     what it does for a writer in the editor. Output is the continuation alone, which
     can be redirected; progress and timings go to standard error.
-    """
-    if cursor is not None and select_range is not None:
-        fail("--cursor and --select cannot both be given.")
 
-    text = sys.stdin.read()
-    if not text.strip():
+    An .ink file is read as the API reads it, from a file or from standard input: the
+    prose of its body is what is sent, never its other sections. A file in a story's
+    chapters directory also sends the story's synopsis, unless --synopsis is given, and
+    the stored context summary it carries. Offsets are into the body.
+    """
+    if sum(option is not None for option in (cursor, select_range, before)) > 1:
+        fail("--cursor, --select and --before cannot be combined.")
+    if count_tokens and not dry_run:
+        fail("--count-tokens needs --dry-run.")
+    if model is None and not (show_prompt or dry_run):
+        fail("--model is required, unless --show-prompt or --dry-run is given.")
+    if count_tokens and model is None:
+        fail("--count-tokens needs --model.")
+
+    text = file.read_text(encoding="utf-8") if file is not None else sys.stdin.read()
+    document = ink.parse(text)
+    body = document.body
+    if not body.strip():
+        if file is not None:
+            fail(f"No text in the body of {file}.")
         fail("No text on standard input. Pipe a file or type text and end with Ctrl-D.")
 
-    at_cursor = prompt.cursor_from_offset(text, cursor) if cursor is not None else None
-    at_selection = _parse_select(select_range, text) if select_range is not None else None
+    if before is not None:
+        found = body.count(before)
+        if not found:
+            fail(f'"{before}" does not occur in the body.')
+        if found > 1:
+            typer.secho(f'[WARNING] "{before}" occurs {found} times; using the first.', fg=typer.colors.YELLOW, err=True)
+        cursor = body.index(before)
 
-    if show_prompt:
+    at_cursor = prompt.cursor_from_offset(body, cursor) if cursor is not None else None
+    at_selection = _parse_select(select_range, body) if select_range is not None else None
+
+    if file is not None and not synopsis:
+        synopsis = story_synopsis(file)
+    stored = context_summary.parse_section(document.sections.get(ink.SECTION_CONTEXT_SUMMARY, ""))
+    summary_text = stored.text if stored is not None else ""
+    tags = ink.tags_of(document.metadata)
+
+    if show_prompt or dry_run:
         svc = service(think, send_selection)
         try:
-            rendered = prompt.render(
-                prompt.assemble(
-                    text,
-                    budget=svc.defaults.prompt_budget,
-                    cursor=at_cursor,
-                    selection=at_selection,
-                    prefix_share=svc.defaults.prefix_share,
-                    send_selection=svc.defaults.send_selection,
-                    synopsis=synopsis,
-                    instruction=instruction,
-                )
+            report = prompt.inspect_prompt(
+                body,
+                budget=svc.defaults.prompt_budget,
+                cursor=at_cursor,
+                selection=at_selection,
+                prefix_share=svc.defaults.prefix_share,
+                send_selection=svc.defaults.send_selection,
+                synopsis=synopsis,
+                summary=summary_text,
+                instruction=instruction,
+                stored_dropped_chars=stored.dropped_chars if stored is not None else None,
             )
         except prompt.CursorOutOfRange as error:
             fail(str(error))
         else:
-            typer.echo(rendered)
+            typer.echo(report.rendered)
+        if dry_run:
+            measured = None
+            if count_tokens and model is not None:
+                try:
+                    measured = asyncio.run(svc.measure(model, report.rendered, tags=tags))
+                except (LLMError, UnknownModel, RefusedProvider) as error:
+                    fail(str(error))
+            crowded = _print_report(report, svc.defaults, instruction, model, measured)
+            if report.failed or crowded:
+                raise typer.Exit(code=1)
         return
 
+    assert model is not None  # checked above
     asyncio.run(
         _stream(
             model,
-            text,
+            body,
             think,
             cursor=at_cursor,
             selection=at_selection,
             send_selection=send_selection,
             synopsis=synopsis,
+            summary=summary_text,
             instruction=instruction,
-            tags=tags_in(text),
+            tags=tags,
         )
     )
+
+
+#: Tokens a dry run's measured prompt must leave free in the context window: a
+#: continuation is at most two sentences, and a fill-in-the-middle or a rewrite a few more.
+REPLY_TOKENS = 256
+
+
+def story_synopsis(path: Path) -> str:
+    """The synopsis of the story the chapter file `path` belongs to: `story.yaml`'s
+    `synopsis`, found as the API's scanner finds it, in the directory above `chapters/`.
+    `""` for any other file, which is what the API sends for it too."""
+    if path.resolve().parent.name != CHAPTERS:
+        return ""
+    manifest = read_manifest(path.resolve().parent.parent / MANIFEST)
+    return str(manifest.get("synopsis") or "")
+
+
+def _print_report(
+    report: prompt.PromptReport,
+    options: GenerationOptions,
+    instruction: str,
+    model: str | None,
+    measured: PromptMeasure | None,
+) -> bool:
+    """The dry run's report, on standard error: the request, the sections, the checks.
+
+    Returns whether the model's own token count leaves less than `REPLY_TOKENS` of its
+    context window for an answer."""
+    crowded = False
+    lines = ["", "== request"]
+    shape = report.shape + (" + instruction" if instruction else "")
+    lines.append(f"shape: {shape}")
+    sent = {
+        "temperature": options.temperature,
+        "num_ctx": options.num_ctx,
+        "think": options.think,
+    }
+    lines.append(
+        "sent: "
+        + ", ".join(f"{name}={value}" if value is not None else f"{name}=not sent" for name, value in sent.items())
+    )
+    lines.append(f"model: {model or 'none given'}")
+    lines.append("")
+    lines.append("== sections (tokens estimated at 4 characters each)")
+    lines.append(f"{'section':<22}{'chars':>8}{'~tokens':>9}  first and last 40 characters")
+    for row in report.rows:
+        edges = f"{row.head!r} … {row.tail!r}" if row.characters > 2 * prompt.EXCERPT else repr(row.head)
+        lines.append(f"{row.name:<22}{row.characters:>8}{row.tokens:>9}  {edges}")
+    total = len(report.rendered)
+    lines.append(f"{'whole prompt':<22}{total:>8}{-(-total // prompt.CHARS_PER_TOKEN):>9}")
+    if measured is not None:
+        tokens, cached, window = measured.prompt_tokens, measured.cached_tokens, measured.context_window
+        lines.append("")
+        lines.append("== measured by the model")
+        lines.append(f"prompt tokens: {tokens} (of which {cached} read from cache)")
+        lines.append(f"context window: {window if window is not None else 'not reported; see `ollama ps`'}")
+        if window is not None:
+            crowded = tokens + REPLY_TOKENS > window
+            level = prompt.FAIL if crowded else prompt.OK
+            lines.append(f"{level}: prompt is {tokens} of {window} tokens" + (f", less than {REPLY_TOKENS} left to answer with" if crowded else ""))
+    lines.append("")
+    lines.append("== checks")
+    colours = {prompt.OK: typer.colors.GREEN, prompt.WARN: typer.colors.YELLOW, prompt.FAIL: typer.colors.RED}
+    for line in lines:
+        typer.echo(line, err=True)
+    for finding in report.checks:
+        typer.secho(f"{finding.level:<5}{finding.name}: {finding.detail}", fg=colours[finding.level], err=True)
+    return crowded
 
 
 @llm_app.command("title")
@@ -855,6 +1015,7 @@ async def _stream(
     selection: prompt.CursorRange | None = None,
     send_selection: bool | None = None,
     synopsis: str = "",
+    summary: str = "",
     instruction: str = "",
     tags: Collection[str] = (),
 ) -> None:
@@ -864,7 +1025,14 @@ async def _stream(
 
     try:
         async for chunk in service(think, send_selection).stream(
-            model, text, tags=tags, cursor=cursor, selection=selection, synopsis=synopsis, instruction=instruction
+            model,
+            text,
+            tags=tags,
+            cursor=cursor,
+            selection=selection,
+            synopsis=synopsis,
+            summary=summary,
+            instruction=instruction,
         ):
             if first_chunk_at is None:
                 first_chunk_at = time.monotonic()

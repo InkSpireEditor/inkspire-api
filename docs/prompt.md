@@ -373,6 +373,42 @@ request raise its own limit would defeat the limit entirely.
 (`sharedSettings.ts`) persists a writer's own choice in `localStorage` from the first change on,
 which is why it is `.env` → `localStorage` → request, not `.env` → request alone.
 
+## Seeing the prompt before it is sent
+
+`inkspire llm generate` builds the prompt the way the route does, so a writer can read it, and
+check it, before any model sees it.
+
+    inkspire llm generate chapter.ink --before "text the caret goes before" --dry-run
+    inkspire llm generate chapter.ink --before "..." --dry-run --count-tokens -m local-ollama/gemma4:12b
+
+- **What is read.** From a file, or from standard input, the file is parsed with `ink.parse`
+  and only its body is sent, as the route does. A file inside a story's `chapters/` directory
+  also sends the story's `synopsis` from `story.yaml` (`--synopsis` overrides it), and any stored
+  `ink:context_summary` is passed to `assemble`, which renders it only when the prefix is
+  trimmed. A file anywhere else sends no synopsis. A notes folder's context is not read.
+  `--cursor` and `--select` are offsets into the body, and `--before TEXT` puts the caret just
+  before the first occurrence of TEXT.
+- **`--dry-run`.** Standard output is the rendered prompt, as with `--show-prompt`. Standard
+  error is a report: the shape; the `temperature`, `num_ctx` and `think` that would be sent,
+  each as a value or as "not sent"; one row per section (the synopsis, the rules, the summary,
+  the writer's instruction, the text before, the selection, the text after) with its characters,
+  an estimate of its tokens at four characters each, and its first and last 40 characters; and
+  checks. The command exits 1 if a check fails.
+- **The checks** (`prompt.inspect_prompt`): each section is found verbatim in the prompt, in
+  template order; the text before is the end of the body's text before the caret, and the text
+  after the start of the text after it, with the characters trimmed from each reported; the text
+  before, the selection and the text after rebuild the body exactly; the stored summary was
+  written for the number of characters this request drops; no `===== ink:` line is in the prompt;
+  `【...】` notes in the prose are counted, since the model reads them as story; a continuation
+  that ends on whitespace is flagged, because Google's gemma4 chat template trims the user
+  message; and the prose is within the budget.
+- **`--count-tokens`.** On a provider with the `ollama` protocol, with `--model`, one request
+  that writes a single token is sent with the same payload. The report then gives Ollama's own
+  `prompt_eval_count`, the tokens it read from its cache, and the context window the model is
+  loaded with from `/api/ps` (the report says so when `/api/ps` has no `context_length`). It
+  exits 1 if the prompt leaves fewer than 256 tokens of the window for an answer. This loads the
+  model.
+
 ## Why the server assembles and the editor inserts
 
 The server decides what the model is asked. It does not decide where the answer's characters

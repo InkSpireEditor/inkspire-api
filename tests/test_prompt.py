@@ -573,3 +573,103 @@ def test_instruction_renders_unconditionally_unlike_summary() -> None:
     renders whether or not this request's own trim cuts anything."""
     context = assemble("Short.", budget=10_000, instruction="Make this more neutral.")
     assert context.instruction == "Make this more neutral."
+
+
+# --- inspect_prompt -----------------------------------------------------------
+
+PARAGRAPHS = [f"Foo opened door {n}. Bar waited and said nothing." for n in range(1, 9)]
+STORY = "\n\n".join(PARAGRAPHS) + "\n"
+
+
+def levels(report) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    for check in report.checks:
+        found.setdefault(check.name, []).append(check.level)
+    return found
+
+
+def test_inspect_prompt_renders_what_assemble_and_render_do() -> None:
+    from inkspire_api.prompt import inspect_prompt
+
+    report = inspect_prompt(STORY, budget=10_000, synopsis="Foo and Bar wait.")
+    expected = render(assemble(STORY, budget=10_000, synopsis="Foo and Bar wait."))
+    assert report.rendered == expected
+    assert report.shape == "continuation"
+
+
+def test_inspect_prompt_an_untrimmed_continuation_passes_every_check() -> None:
+    from inkspire_api.prompt import FAIL, WARN, inspect_prompt
+
+    report = inspect_prompt(STORY.rstrip("\n"), budget=10_000, synopsis="Foo and Bar wait.")
+    assert not any(check.level in (WARN, FAIL) for check in report.checks), report.checks
+    assert [row.name for row in report.rows] == ["synopsis", "rules", "text before"]
+    assert report.dropped_before == 0
+
+
+def test_inspect_prompt_names_the_shape_of_each_template() -> None:
+    from inkspire_api.prompt import inspect_prompt
+
+    middle = Cursor(para=3, offset=5)
+    assert inspect_prompt(STORY, budget=10_000, cursor=middle).shape == "fill-in-the-middle"
+    anchor = CursorRange(Cursor(para=2, offset=0), Cursor(para=3, offset=5))
+    assert inspect_prompt(STORY, budget=10_000, selection=anchor, send_selection=True).shape == "rewrite"
+
+
+def test_inspect_prompt_reports_a_trimmed_start_and_a_summary_that_fits() -> None:
+    from inkspire_api.prompt import WARN, inspect_prompt
+
+    probe = inspect_prompt(STORY, budget=200)
+    assert probe.dropped_before > 0
+    report = inspect_prompt(
+        STORY, budget=200, summary="Foo met Bar.", stored_dropped_chars=probe.dropped_before
+    )
+    assert levels(report)["text before"] == [WARN]
+    assert levels(report)["summary"] == ["OK"]
+    assert [row.name for row in report.rows if row.name == "summary"] == ["summary"]
+
+
+def test_inspect_prompt_warns_when_the_summary_was_written_for_another_trim() -> None:
+    from inkspire_api.prompt import WARN, inspect_prompt
+
+    report = inspect_prompt(STORY, budget=200, summary="Foo met Bar.", stored_dropped_chars=3)
+    assert levels(report)["summary"] == [WARN]
+
+
+def test_inspect_prompt_warns_when_a_trimmed_prefix_has_no_summary() -> None:
+    from inkspire_api.prompt import WARN, inspect_prompt
+
+    assert levels(inspect_prompt(STORY, budget=200))["summary"] == [WARN]
+
+
+def test_inspect_prompt_counts_notes_on_the_side_they_are_on() -> None:
+    from inkspire_api.prompt import WARN, inspect_prompt
+
+    body = "Foo opened the door.\n\n【TODO: Bar arrives.】\n"
+    report = inspect_prompt(body, budget=10_000, cursor=Cursor(para=0, offset=20))
+    notes = [check for check in report.checks if check.name == "notes"]
+    assert [check.level for check in notes] == [WARN]
+    assert "text after" in notes[0].detail
+
+
+def test_inspect_prompt_fails_on_a_file_fence_in_the_prose() -> None:
+    from inkspire_api.prompt import FAIL, inspect_prompt
+
+    report = inspect_prompt("Foo said hello.\n===== ink:provenance\nx\n", budget=10_000)
+    assert levels(report)["file sections"] == [FAIL]
+    assert report.failed
+
+
+def test_inspect_prompt_warns_when_a_continuation_ends_on_whitespace() -> None:
+    from inkspire_api.prompt import WARN, inspect_prompt
+
+    assert levels(inspect_prompt(STORY, budget=10_000))["ending"] == [WARN]
+    assert "ending" not in levels(inspect_prompt(STORY.rstrip("\n"), budget=10_000))
+
+
+def test_inspect_prompt_split_check_holds_for_every_caret_position() -> None:
+    from inkspire_api.prompt import inspect_prompt
+
+    for offset in range(0, len(STORY), 7):
+        cursor = cursor_from_offset(STORY, offset)
+        report = inspect_prompt(STORY, budget=10_000, cursor=cursor)
+        assert levels(report)["split"] == ["OK"], offset
