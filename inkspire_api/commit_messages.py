@@ -10,6 +10,11 @@ template (`templates/commit_message.j2`) asks for one line, `<Kind>: <what>`, ab
 files rather than the story's events. Answered in one response through
 `LLMService.complete`, from `INKSPIRE_LLM_SMALL_MODEL`, as a title is (`titles.py`).
 
+With `files`, a list of chapter and one-shot ids, the proposal describes those files
+alone, compared between `HEAD` and the working tree, staged or not: `POST
+/api/git/commit` with the same `files` commits them from the working tree, and leaves
+whatever else is staged out of the commit.
+
 Only the body of an `.ink` file is compared: every edited paragraph changes its hash in
 `ink:provenance`, and a save can rewrite `ink:context_summary`, so a raw diff of the file
 would be mostly hashes. A `story.yaml` is compared as it is. Any other staged path is
@@ -23,7 +28,8 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
-from pathlib import PurePosixPath
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 
 from fastapi import APIRouter, HTTPException, Request, status
 from git import Repo
@@ -37,7 +43,7 @@ from .deps import CurrentUser, SettingsDep
 from .files import ScannerDep
 from .fs import derive_id
 from .llm import LLMError, RefusedProvider, ServiceDep, UnknownModel
-from .repository import GitRefused, NameStatus, RepoDep, parse_name_status
+from .repository import GitRefused, NameStatus, RepoDep, Selection, parse_name_status, selected
 from .storage import CHAPTER_SUFFIX, CHAPTERS, MANIFEST, SPACE, STORIES, Scanner, Tree
 
 router = APIRouter(prefix="/git", tags=["git"])
@@ -50,6 +56,7 @@ COMMIT_MESSAGE_TEMPLATE = "commit_message.j2"
 MAX_PROPOSAL_LENGTH = 120
 
 NOTHING_STAGED = "Nothing is staged."
+NOTHING_SELECTED = "Nothing to commit: those files have not changed."
 NO_SMALL_MODEL = (
     "No small model is configured. Set INKSPIRE_LLM_SMALL_MODEL to a model this "
     "feature may call."
@@ -68,9 +75,11 @@ STATES = {
 
 
 class CommitMessageRequest(BaseModel):
-    """`previous` is the last proposal, sent by the dice button to ask for another one."""
+    """`previous` is the last proposal, sent by the dice button to ask for another one.
+    `files`, chapter and one-shot ids, asks for a message about those files alone."""
 
     previous: str | None = Field(default=None, max_length=MAX_PROPOSAL_LENGTH)
+    files: list[str] = []
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,6 +121,26 @@ def staged(repo: Repo) -> list[NameStatus]:
     return entries
 
 
+#: The `--name-status` letter each status state is read as, for a selection of files.
+#: A rename the status reports has no old path there, so it reads as an addition.
+CODES = {"added": "A", "untracked": "A", "renamed": "A", "deleted": "D"}
+
+
+def selected_entries(repo: Repo, files: Sequence[str]) -> list[NameStatus]:
+    """The changes of the chapters and one-shots `files` names, staged or not, as
+    entries against `HEAD`. Refused with `GitRefused` when none of them has changed."""
+    entries = []
+    for change in selected(repo, Selection(files=list(files))):
+        code = CODES.get(change["state"], "M")
+        path = change["path"]
+        entries.append(
+            NameStatus(code, None if code == "A" else path, None if code == "D" else path)
+        )
+    if not entries:
+        raise GitRefused(NOTHING_SELECTED)
+    return entries
+
+
 def label_of(path: str, tree: Tree) -> str:
     """`path` named as the writer knows it, from the scan; the path itself when the scan
     has nothing there (a deleted file, or a path outside every story)."""
@@ -139,11 +168,17 @@ def label_of(path: str, tree: Tree) -> str:
     return path
 
 
-def _text(repo: Repo, revision: str, path: str | None) -> str:
-    """The text of `path` at `revision` (`HEAD`, or `""` for the index), `""` where it is
-    not there."""
+def _text(repo: Repo, revision: str | None, path: str | None) -> str:
+    """The text of `path` at `revision` (`HEAD`, `""` for the index, or `None` for the
+    working tree), `""` where it is not there."""
     if path is None:
         return ""
+    if revision is None:
+        assert repo.working_tree_dir is not None
+        try:
+            return (Path(repo.working_tree_dir) / path).read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return ""
     try:
         return repo.git.show(f"{revision}:{path}")
     except GitCommandError:
@@ -160,12 +195,13 @@ def _compared(path: str, text: str) -> str | None:
     return None
 
 
-def diff_of(repo: Repo, entry: NameStatus) -> str:
-    """The unified diff of one staged entry's compared text, one line of context, without
-    the `---`/`+++` header; `""` for a deletion or a path that is not compared."""
+def diff_of(repo: Repo, entry: NameStatus, source: str | None = "") -> str:
+    """The unified diff of one entry's compared text, one line of context, without the
+    `---`/`+++` header; `""` for a deletion or a path that is not compared. The new text
+    is read from `source`: the index by default, the working tree for `None`."""
     if entry.new is None:
         return ""
-    new = _compared(entry.new, _text(repo, "", entry.new))
+    new = _compared(entry.new, _text(repo, source, entry.new))
     if new is None:
         return ""
     old = _compared(entry.new, _text(repo, "HEAD", entry.old)) or ""
@@ -174,19 +210,27 @@ def diff_of(repo: Repo, entry: NameStatus) -> str:
 
 
 def assemble_commit_message(
-    repo: Repo, scanner: Scanner, *, budget: int, previous: str = ""
+    repo: Repo,
+    scanner: Scanner,
+    *,
+    budget: int,
+    previous: str = "",
+    selection: Sequence[str] = (),
 ) -> CommitMessageContext:
     """Every staged path labelled, and their diffs in order while they fit `budget`
     characters. A diff that does not fit is left out and named under "Not shown:", and
-    the next one is tried."""
+    the next one is tried. With `selection`, file ids, those files' changes in the
+    working tree instead of what is staged."""
     tree = scanner.tree()
     files: list[StagedFile] = []
     not_shown: list[str] = []
     used = 0
-    for entry in staged(repo):
+    entries = selected_entries(repo, selection) if selection else staged(repo)
+    source = None if selection else ""
+    for entry in entries:
         path = entry.new if entry.new is not None else entry.old
         assert path is not None
-        diff = diff_of(repo, entry)
+        diff = diff_of(repo, entry, source)
         if diff and used + len(diff) > budget:
             not_shown.append(path)
             diff = ""
@@ -206,14 +250,17 @@ def assemble_commit_message(
     )
 
 
-def staged_tags(repo: Repo) -> tuple[str, ...]:
+def staged_tags(repo: Repo, selection: Sequence[str] = ()) -> tuple[str, ...]:
     """The tags of every staged `.ink` file, read from its header in the index, so a
-    provider refusing one of them is never sent the others' diffs either."""
+    provider refusing one of them is never sent the others' diffs either. With
+    `selection`, file ids, the tags of those files, read from the working tree."""
     tags: list[str] = []
-    for entry in staged(repo):
+    entries = selected_entries(repo, selection) if selection else staged(repo)
+    source = None if selection else ""
+    for entry in entries:
         if entry.new is None or not entry.new.endswith(CHAPTER_SUFFIX):
             continue
-        for tag in ink.tags_of(ink.parse(_text(repo, "", entry.new)).metadata):
+        for tag in ink.tags_of(ink.parse(_text(repo, source, entry.new)).metadata):
             if tag not in tags:
                 tags.append(tag)
     return tuple(tags)
@@ -263,7 +310,8 @@ async def propose_commit_message(
     """Asks the configured small model for a one-line message naming what is staged.
 
     Costs the same rate-limit token a generation does, as a title does. 409 without a
-    small model and 409 with nothing staged; 403, before anything is sent, when the
+    small model, and 409 with nothing staged or, with `files`, when none of them has
+    changed; 403, before anything is sent, when the
     small model's provider refuses a tag of a staged chapter.
     """
     if not request.app.state.llm_limiter.consume(user.email):
@@ -277,13 +325,14 @@ async def propose_commit_message(
             scanner,
             budget=service.defaults.prompt_budget,
             previous=body.previous or "",
+            selection=body.files,
         )
     )
     try:
         raw = await service.complete(
             settings.llm_small_model,
             prompt,
-            tags=staged_tags(repo),
+            tags=staged_tags(repo, body.files),
             options=service.defaults.overlay(think=False),
         )
     except UnknownModel as error:

@@ -5,7 +5,7 @@
     POST /api/git/stage     {"files", "dir"} stage the chosen chapters, one-shots and manifests
     POST /api/git/unstage   {"files", "dir"} take them out of the index again
     POST /api/git/reset     {"files", "dir"} restore them from the last commit
-    POST /api/git/commit    {"message"}      commit what is staged
+    POST /api/git/commit    {"message", "files"} commit what is staged, or those files alone
     POST /api/git/push                       push the branch to its upstream
     POST /api/git/pull                       fast-forward onto the upstream
 
@@ -33,7 +33,7 @@ rather than a read of whatever else happens to be at that path.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path, PurePosixPath
@@ -90,9 +90,11 @@ class GitTimeout(StorageError):
 
 
 class CommitBody(BaseModel):
-    """What to commit. Only the message: the paths are what is staged."""
+    """What to commit. Without `files`, the paths are what is staged; with them, those
+    chapters and one-shots alone, by id."""
 
     message: Message
+    files: list[str] = []
 
 
 class Selection(BaseModel):
@@ -362,7 +364,7 @@ def _identity(repo: Repo, settings: Settings) -> dict[str, str]:
 # --- commit, push, pull --------------------------------------------------------
 
 
-def _selected(repo: Repo, selection: Selection) -> list[dict]:
+def selected(repo: Repo, selection: Selection) -> list[dict]:
     """The committable changes a selection names, in status order.
 
     An id that matches no change selects nothing, so a file that has not changed and a
@@ -389,7 +391,7 @@ def _in_head(repo: Repo, path: str) -> bool:
 
 def stage(repo: Repo, settings: Settings, selection: Selection) -> dict:
     """Stages the selected changes, additions and deletions alike."""
-    paths = [change["path"] for change in _selected(repo, selection) if change["unstaged"]]
+    paths = [change["path"] for change in selected(repo, selection) if change["unstaged"]]
     if not paths:
         raise GitRefused("Nothing to stage: those files have no unstaged change.")
     try:
@@ -405,7 +407,7 @@ def unstage(repo: Repo, settings: Settings, selection: Selection) -> dict:
     A path the last commit does not have is removed from the index, which leaves it
     untracked; one it has is put back to what the commit holds.
     """
-    paths = [change["path"] for change in _selected(repo, selection) if change["staged"]]
+    paths = [change["path"] for change in selected(repo, selection) if change["staged"]]
     if not paths:
         raise GitRefused("Nothing to unstage: those files have no staged change.")
     known = [path for path in paths if _in_head(repo, path)]
@@ -429,7 +431,7 @@ def reset(repo: Repo, scanner: Scanner, settings: Settings, selection: Selection
     """
     paths = [
         change["path"]
-        for change in _selected(repo, selection)
+        for change in selected(repo, selection)
         if change["state"] in ("modified", "deleted")
     ]
     if not paths:
@@ -450,20 +452,43 @@ def reset(repo: Repo, scanner: Scanner, settings: Settings, selection: Selection
     return status(repo)
 
 
-def commit(repo: Repo, settings: Settings, message: str) -> dict:
-    """Commits what is staged, and answers the new status.
+def commit(repo: Repo, settings: Settings, message: str, files: Sequence[str] = ()) -> dict:
+    """Commits what is staged, or the files named, and answers the new status.
 
-    Only the index is committed. What the API stages is decided by `/stage`; anything
-    staged by hand is committed with it.
+    Without `files`, only the index is committed. What the API stages is decided by
+    `/stage`; anything staged by hand is committed with it.
+
+    With `files`, their committable changes are staged and committed alone (`git commit
+    --only`): every other staged path is left out of the commit and is still staged
+    afterwards.
     """
-    if not repo.git.diff("--cached", "--name-only", "-z"):
-        raise GitRefused("Nothing is staged.")
-    paths = [path for path in repo.git.diff("--cached", "--name-only", "-z").split("\0") if path]
+    if files:
+        paths = [change["path"] for change in selected(repo, Selection(files=list(files)))]
+        if not paths:
+            raise GitRefused("Nothing to commit: those files have not changed.")
+    else:
+        paths = [
+            path for path in repo.git.diff("--cached", "--name-only", "-z").split("\0") if path
+        ]
+        if not paths:
+            raise GitRefused("Nothing is staged.")
 
     identity = _identity(repo, settings)
     try:
         with repo.git.custom_environment(**identity):
-            _run(repo.git.commit, "-m", message, timeout=settings.git_timeout)
+            if files:
+                _run(repo.git.add, "-A", "--", *paths, timeout=settings.git_timeout)
+                _run(
+                    repo.git.commit,
+                    "--only",
+                    "-m",
+                    message,
+                    "--",
+                    *paths,
+                    timeout=settings.git_timeout,
+                )
+            else:
+                _run(repo.git.commit, "-m", message, timeout=settings.git_timeout)
     except GitCommandError as error:
         raise GitRefused(_explanation(error)) from error
 
@@ -952,8 +977,8 @@ def git_reset(
 
 @router.post("/commit")
 def git_commit(body: CommitBody, settings: SettingsDep, repo: RepoDep, _lock: LockDep) -> dict:
-    """Commits what is staged."""
-    return commit(repo, settings, body.message)
+    """Commits what is staged, or the files the body names."""
+    return commit(repo, settings, body.message, body.files)
 
 
 @router.post("/push")

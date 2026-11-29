@@ -638,6 +638,16 @@ a trailing full stop, and caps it at 120 characters; a line without a known kind
 answered, since the writer edits it before committing. `inkspire llm commit-message` runs the
 same assembly on the index of `INKSPIRE_DATA_ROOT`, `--show-prompt` printing the prompt.
 
+`files`, a list of chapter and one-shot ids (api#62), asks about those files alone: the
+sidebar's Commit entry sends one file's id, then commits that file with the same `files`.
+The list is then built from the status entries of those files instead of the index, each
+compared between `HEAD` and the file on disk, staged or not, and their tags are read from the
+files on disk. Anything else staged is not listed, since that commit leaves it out. The status
+has no old path for a rename, so a renamed file reads as `added`. A chapter renamed through the
+API is a deletion of the old path and an addition of the new one in git; committing the renamed
+file commits the addition, and the deletion stays a change in the git panel. Committing a new
+chapter does not commit its story's `story.yaml` either.
+
 ## Providers that refuse a file's tags
 
 A provider in `config/providers.yaml` may list `refused_tags`. A file whose `ink:meta` carries
@@ -654,7 +664,7 @@ The callers read the tags from the scan entry they already look up:
 | `POST .../generate` | 403, before any chunk |
 | `POST /stories/file/{id}/title` | 403 |
 | `POST .../complete` | 403 |
-| `POST /git/commit-message` | 403, for a tag of any staged chapter |
+| `POST /git/commit-message` | 403, for a tag of any staged chapter, or of a chapter `files` names |
 | the background context summary (`documents._schedule_summary`) | skipped without a message, before the account's summary budget is spent; `summaries.update` also logs and swallows a `RefusedProvider`, so one cannot escape the background task |
 | `inkspire llm generate`, `title`, `summary`, `complete` | exit non-zero with the same message, for a text whose header carries the tag |
 | `inkspire llm commit-message` | exits non-zero with the same message, for a tag of any staged chapter |

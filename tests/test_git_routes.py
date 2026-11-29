@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from git import Repo
 
+from inkspire_api.fs import derive_id
 from inkspire_api.repository import NotARepository, open_repository
 from tests.conftest import chapter_id, make_lorebook, make_story, make_timeline, story_id
 
@@ -214,6 +215,67 @@ def test_commit_takes_only_what_is_staged(
     remaining = [c for c in body["changes"] if c["committable"]]
     assert [c["path"] for c in remaining] == ["stories/example/chapters/two.ink"]
     assert remaining[0]["unstaged"] is True
+
+
+def test_committing_files_commits_them_alone_and_leaves_the_index_staged(
+    logged_in: TestClient, git_root: Repo, data_root: Path
+) -> None:
+    story = make_story(
+        data_root, "example", title="Example Story", chapters={"one.ink": "One.", "two.ink": "Two."}
+    )
+    _stage_all(logged_in)
+    logged_in.post("/api/git/commit", json={"message": "Two chapters"})
+
+    (story / "chapters" / "one.ink").write_text("One, edited.", encoding="utf-8")
+    (story / "chapters" / "two.ink").write_text("Two, edited.", encoding="utf-8")
+    one = chapter_id(logged_in, "Example Story", "one")
+    two = chapter_id(logged_in, "Example Story", "two")
+    assert logged_in.post("/api/git/stage", json={"files": [one]}).status_code == 200
+
+    response = logged_in.post("/api/git/commit", json={"message": "Edit two", "files": [two]})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["committed"] == ["stories/example/chapters/two.ink"]
+    assert git_root.git.show("HEAD:stories/example/chapters/two.ink") == "Two, edited."
+    assert git_root.git.show("HEAD:stories/example/chapters/one.ink") == "One."
+    remaining = [c for c in body["changes"] if c["committable"]]
+    assert [c["path"] for c in remaining] == ["stories/example/chapters/one.ink"]
+    assert remaining[0]["staged"] is True
+
+
+def test_committing_files_takes_a_new_chapter_and_a_deleted_one(
+    logged_in: TestClient, git_root: Repo, data_root: Path
+) -> None:
+    story = _committed_story(logged_in, git_root, data_root)
+    (story / "chapters" / "three.ink").write_text("Three.", encoding="utf-8")
+    three = chapter_id(logged_in, "Example Story", "three")
+    two = derive_id("stories", "stories/example/chapters/two.ink")
+    (story / "chapters" / "two.ink").unlink()
+
+    response = logged_in.post(
+        "/api/git/commit", json={"message": "Three for two", "files": [three, two]}
+    )
+    assert response.status_code == 200
+    assert sorted(response.json()["committed"]) == [
+        "stories/example/chapters/three.ink",
+        "stories/example/chapters/two.ink",
+    ]
+    files = git_root.git.ls_tree("-r", "--name-only", "HEAD").split("\n")
+    assert "stories/example/chapters/three.ink" in files
+    assert "stories/example/chapters/two.ink" not in files
+
+
+def test_committing_a_file_that_has_not_changed_is_refused(
+    logged_in: TestClient, git_root: Repo, data_root: Path
+) -> None:
+    _committed_story(logged_in, git_root, data_root)
+    one = chapter_id(logged_in, "Example Story", "one")
+    head = git_root.head.commit.hexsha
+
+    response = logged_in.post("/api/git/commit", json={"message": "Nothing", "files": [one]})
+    assert response.status_code == 409
+    assert "not changed" in response.json()["message"]
+    assert git_root.head.commit.hexsha == head
 
 
 # --- stage, unstage, reset ------------------------------------------------------

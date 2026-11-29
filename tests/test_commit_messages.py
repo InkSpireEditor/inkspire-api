@@ -20,6 +20,7 @@ from tests.conftest import EMAIL, PASSWORD, answer_body, llm_service, make_story
 from tests.test_llm import COMMIT_MESSAGE_PROMPTS
 
 from inkspire_api import commit_messages, llm
+from inkspire_api.fs import derive_id
 from inkspire_api.repository import GitRefused
 from inkspire_api.settings import get_settings
 from inkspire_api.storage import Scanner
@@ -217,6 +218,57 @@ def test_the_tags_are_those_of_the_staged_chapters_in_the_index(
     assert set(commit_messages.staged_tags(git_root)) == {"perso", "draft"}
 
 
+def _id(filename: str) -> str:
+    return derive_id("stories", f"{STORY}/chapters/{filename}")
+
+
+def test_a_selection_is_compared_in_the_working_tree_and_ignores_the_index(
+    git_root: Repo, data_root: Path
+) -> None:
+    _committed_story(git_root, data_root)
+    _chapter(data_root, "04.ink", "She turned the seal over in her fingers.\n")
+    git_root.git.add("-A")
+    _chapter(data_root, "02.ink", CHAPTER_2 + "\n" + ADDED)
+
+    context = commit_messages.assemble_commit_message(
+        git_root, Scanner(data_root), budget=10_000, selection=[_id("02.ink")]
+    )
+
+    assert [(f.state, f.path) for f in context.files] == [("modified", f"{STORY}/chapters/02.ink")]
+    assert "+" + ADDED.strip() in context.files[0].diff
+
+
+def test_a_new_untracked_chapter_in_a_selection_is_added(git_root: Repo, data_root: Path) -> None:
+    _committed_story(git_root, data_root)
+    _chapter(data_root, "03.ink", CHAPTER_3)
+
+    context = commit_messages.assemble_commit_message(
+        git_root, Scanner(data_root), budget=10_000, selection=[_id("03.ink")]
+    )
+
+    assert [(f.state, f.path) for f in context.files] == [("added", f"{STORY}/chapters/03.ink")]
+    assert context.files[0].diff == "@@ -0,0 +1 @@\n+" + CHAPTER_3.strip()
+
+
+def test_a_selection_with_no_change_is_refused(git_root: Repo, data_root: Path) -> None:
+    _committed_story(git_root, data_root)
+    with pytest.raises(GitRefused, match="not changed"):
+        commit_messages.assemble_commit_message(
+            git_root, Scanner(data_root), budget=10_000, selection=[_id("02.ink")]
+        )
+
+
+def test_the_tags_of_a_selection_are_read_from_the_working_tree(
+    git_root: Repo, data_root: Path
+) -> None:
+    _committed_story(git_root, data_root)
+    _chapter(data_root, "04.ink", "===== ink:meta\ntags: [perso]\n===== ink:body\nShe turned.\n")
+    git_root.git.add("-A")
+    _chapter(data_root, "02.ink", "===== ink:meta\ntags: [draft]\n===== ink:body\nHe.\n")
+
+    assert commit_messages.staged_tags(git_root, [_id("02.ink")]) == ("draft",)
+
+
 # --- clean_commit_message -------------------------------------------------------
 
 
@@ -390,3 +442,45 @@ def test_a_proposal_stages_and_commits_nothing(
 
     assert git_root.head.commit.hexsha == head
     assert git_root.git.diff("--cached", "--name-only") == staged
+
+
+def test_files_ask_about_those_files_alone(message_client, git_root: Repo, data_root: Path) -> None:
+    _committed_story(git_root, data_root)
+    _chapter(data_root, "04.ink", "She turned the seal over in her fingers.\n")
+    git_root.git.add("-A")
+    _chapter(data_root, "02.ink", CHAPTER_2 + "\n" + ADDED)
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, text=answer_body("Updated: chapter 2 of Example Story"))
+
+    message_client.handlers["handler"] = handler
+    response = message_client.post("/api/git/commit-message", json={"files": [_id("02.ink")]})
+
+    assert response.status_code == 200
+    prompt = seen["messages"][0]["content"]
+    assert "+" + ADDED.strip() in prompt
+    assert "04.ink" not in prompt
+
+
+def test_files_with_no_change_are_a_409(message_client, git_root: Repo, data_root: Path) -> None:
+    _example_1(git_root, data_root)
+    response = message_client.post("/api/git/commit-message", json={"files": [_id("01.ink")]})
+    assert response.status_code == 409
+    assert message_client.requests == []
+
+
+def test_a_refused_tag_on_a_selected_file_sends_nothing(
+    message_client, git_root: Repo, data_root: Path
+) -> None:
+    _committed_story(git_root, data_root)
+    _chapter(data_root, "04.ink", "===== ink:meta\ntags: [perso]\n===== ink:body\nShe turned.\n")
+    message_client.handlers["handler"] = lambda request: httpx.Response(
+        200, text=answer_body("Updated: chapter 4")
+    )
+
+    response = message_client.post("/api/git/commit-message", json={"files": [_id("04.ink")]})
+
+    assert response.status_code == 403
+    assert message_client.requests == []
