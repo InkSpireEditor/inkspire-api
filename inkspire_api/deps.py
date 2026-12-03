@@ -51,6 +51,12 @@ def current_user(
 
     email = claims.get("username")
     user = session.scalar(select(User).where(User.email == email)) if email else None
+    # Returns the connection to the pool now rather than when the request ends. The
+    # route runs in a worker thread of its own; a request holding a connection while it
+    # waits for one, beside requests holding every worker thread while they wait for a
+    # connection, stops all of them until the pool's timeout fails them with a 500. The
+    # account's columns are loaded, so the routes can read them from the detached object.
+    session.close()
     if user is None:
         # A token signed for an account that has since been deleted.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid JWT Token")

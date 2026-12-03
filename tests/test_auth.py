@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import jwt
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from tests.conftest import EMAIL, PASSWORD, add_refresh_token, bearer, set_cookies
@@ -520,3 +520,45 @@ def test_importing_the_module_does_not_require_configuration() -> None:
     import importlib
 
     importlib.reload(importlib.import_module("inkspire_api.main"))
+
+
+# --- the connection pool -----------------------------------------------------
+
+
+def test_many_concurrent_requests_do_not_exhaust_the_connection_pool(
+    settings: Settings, user: User, data_root
+) -> None:
+    """A page that reads every chapter at once sends dozens of requests together.
+
+    Each authenticates in a worker thread, then runs its route in another. If the
+    connection taken to look up the account stayed checked out until the request ended,
+    the threads waiting for a connection would hold every worker thread, the requests
+    holding a connection could not get one to run their route, and the waiting ones
+    would fail with a 500 when the pool's timeout ran out. The pool here is two
+    connections with a two-second timeout, so a regression fails in seconds.
+    """
+    small = create_engine(
+        settings.database_url, future=True, pool_size=2, max_overflow=0, pool_timeout=2
+    )
+    factory = sessionmaker(bind=small, expire_on_commit=False, future=True)
+    application = create_app(settings)
+    application.dependency_overrides[get_settings] = lambda: settings
+
+    def _session():
+        with factory() as session:
+            yield session
+
+    application.dependency_overrides[get_session] = _session
+    try:
+        with TestClient(application) as client:
+            headers = bearer(client)
+
+            def read(_: int) -> int:
+                return client.get("/api/stories/tree", headers=headers).status_code
+
+            with ThreadPoolExecutor(max_workers=100) as pool:
+                codes = list(pool.map(read, range(100)))
+    finally:
+        small.dispose()
+
+    assert codes == [200] * 100
