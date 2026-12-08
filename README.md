@@ -187,4 +187,4 @@ InkSpire is based on code developed by:
 
 ---
 
-*© 2025 InkSpire. Built with care, code, and a bit of inkSpiration.*
+*© 2025-2027 InkSpire. Built with care, code, and a bit of inkSpiration.*
