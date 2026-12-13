@@ -1590,6 +1590,25 @@ def test_the_report_names_the_paragraph_and_the_hash(maintenance, story_repo) ->
 _LONG_BODY = ("Jane Doe is the narrator. " * 400) + "\n\nThe end."
 
 
+def test_file_summaries_writes_the_header_from_the_text_and_the_synopsis(
+    maintenance, story_repo
+) -> None:
+    path = edit(story_repo, "Jane Doe walks.")
+    manifest = path.parent.parent / "story.yaml"
+    manifest.write_text("title: Example Story\nsynopsis: A mill by a river.\n", encoding="utf-8")
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=answer_body("Jane Doe walks."))
+
+    result, seen = maintenance("--file-summaries", handler=handler, small_model="p/model")
+
+    assert result.exit_code == 0, result.output
+    assert "A mill by a river." in seen[0]["messages"][0]["content"]
+    metadata = ink.parse(path.read_text(encoding="utf-8")).metadata
+    assert metadata["summary"] == "Jane Doe walks."
+    assert metadata["summary_chars"] == len(ink.parse(path.read_text("utf-8")).body)
+
+
 def test_provenance_only_makes_no_model_call(maintenance, story_repo) -> None:
     """The default `unexpected` handler raises if the summary pass is ever reached;
     `--provenance` alone must never get there even with a model configured."""

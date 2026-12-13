@@ -281,7 +281,7 @@ def test_a_save_calls_the_summary_model_only_when_its_provider_allows_the_file(
     )
 
     assert response.status_code == 200
-    assert len(refusing_client.requests) == (0 if tagged else 1)
+    assert len(refusing_client.requests) == (0 if tagged else 2)
 
 
 def test_a_refused_summary_does_not_spend_the_summary_budget(

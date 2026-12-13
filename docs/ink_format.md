@@ -78,11 +78,12 @@ flowchart LR
 
 ## The sections defined today
 
-**`ink:meta`** — a YAML mapping. `KNOWN_KEYS` is `("title", "status", "summary", "tags")`; any
+**`ink:meta`** — a YAML mapping. `KNOWN_KEYS` is `("title", "status", "summary", "summary_chars", "tags")`; any
 other key is preserved but not understood. `title` is the name the file is shown under, which is
 why a file can be renamed without being moved. `status` is a free string, with `outline`,
-`draft`, `revised` and `done` suggested. `summary` says what happens in the file. `tags` is a
-list of tags, any number of them.
+`draft`, `revised` and `done` suggested. `summary` says what happens in the file. It is written by hand or by a
+small model (`docs/prompt.md`), and `summary_chars` is the body's length in characters when the
+model last wrote it. `tags` is a list of tags, any number of them.
 
 A tag is a lowercase word: it is trimmed and lowercased, uses `a-z`, `0-9`, `-` and `_`, and is at
 most `MAX_TAG_LENGTH` (32) characters. `ink.normalise_tag` and `ink.normalise_tags` are the one

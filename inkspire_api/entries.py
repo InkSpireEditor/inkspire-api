@@ -37,12 +37,16 @@ class StoredDocument(NamedTuple):
 
     `provenance` and `context_summary` are each a section's text, unparsed. `ink.py`
     carries a section it does not read, and a scanner is no different.
+
+    `summary_chars` is the header's own record of how long the body was when its
+    `summary:` was last generated (api#65), `0` where there is none.
     """
 
     relpath: PurePosixPath
     body: str
     provenance: str | None
     context_summary: str | None = None
+    summary_chars: int = 0
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,6 @@
 # Routes
 
-Every route the API serves, 51 in all, with what it takes, what it answers and how it fails. The
+Every route the API serves, 53 in all, with what it takes, what it answers and how it fails. The
 routers are in `inkspire_api/`: `main.py` (`/api/me`), `auth.py`, `files.py`, `documents.py`, `activity.py`, `llm.py`, `titles.py`,
 `completions.py`, `timelines.py`, `lore.py`, `repository.py` and `commit_messages.py`. This document lists what those
 files declare, and `tests/test_routes_doc.py` fails if a route is added or removed without this
@@ -117,6 +117,7 @@ Two shorter calls answer in one response:
 
 | Route | Takes | Answers |
 |---|---|---|
+| `POST /api/stories/file/{file_id}/summary`, `POST /api/notes/file/{file_id}/summary` | | `{"summary"}`: a new header `summary:` written from the whole file, replacing the one there. Uses `INKSPIRE_LLM_SMALL_MODEL`; 409 when it is not set, for an empty file, or when the file changed during the call. 403 when that model's provider refuses a tag the file carries, 429 over the summary limit it shares with the background summaries, 502 when the model answers with nothing usable |
 | `POST /api/stories/file/{file_id}/title` | `{"instruction"?}`, or no body | `{"title"}`. Uses `INKSPIRE_LLM_SMALL_MODEL`; 409 when it is not set, 403 when that model's provider refuses a tag the file carries. 422 for an empty file, 429 over the generation limit it shares, 502 when the model answers with nothing usable |
 | `POST /api/stories/file/{file_id}/complete`, `POST /api/notes/file/{file_id}/complete` | `{"model"}` | `{"completion"}`: up to `INKSPIRE_LLM_COMPLETION_TOKENS` tokens, cut at the first complete sentence. 403 when the model's provider refuses a tag the file carries, 422 for an empty file or an unknown model, 429 over its own limit (`INKSPIRE_LLM_COMPLETION_LIMIT` per interval), 502 when the model answers with nothing usable |
 

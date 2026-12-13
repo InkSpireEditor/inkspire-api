@@ -44,7 +44,6 @@ from .files import NotesDep, ScannerDep
 from .fs import MAX_FILE_BYTES
 from .ink import normalise_tags
 from .settings import Settings
-from .storage import Chapter
 
 logger = logging.getLogger(__name__)
 
@@ -1042,9 +1041,7 @@ async def generate_story(
     text = document.body
     if not text.strip():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, EMPTY_FILE)
-    # A one-shot is a bare File, never a Chapter -- it belongs to no story, so it
-    # has no synopsis to offer (api#17).
-    synopsis = scanner.story(file.story_id).summary if isinstance(file, Chapter) else ""
+    synopsis = scanner.synopsis_of(file_id)
     summary = _stored_summary(document.context_summary)
     return await _stream_generation(
         text, body, request, user, service, tags=file.tags, synopsis=synopsis, summary=summary
@@ -1067,8 +1064,7 @@ async def generate_note(
     text = document.body
     if not text.strip():
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, EMPTY_FILE)
-    # A root-level note belongs to no folder, so it has no context to offer (api#17).
-    synopsis = notes.folder(note.folder_id).summary if note.folder_id is not None else ""
+    synopsis = notes.synopsis_of(file_id)
     summary = _stored_summary(document.context_summary)
     return await _stream_generation(
         text, body, request, user, service, tags=note.tags, synopsis=synopsis, summary=summary

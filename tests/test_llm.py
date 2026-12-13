@@ -66,6 +66,7 @@ CONTINUATION_PROMPTS: dict[str, dict[str, str]] = {
         "synopsis",
         "summary",
         "context_summary",
+        "file_summary",
         "completion",
         "instruction",
         "commit_message",

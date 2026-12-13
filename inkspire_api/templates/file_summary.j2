@@ -1,0 +1,16 @@
+You are helping a writer keep track of their own story.
+
+Below is one of its files. Summarise what happens in it, or what it is about, in one
+paragraph: who is in it, where it is, and any fact a later part of the story would need to
+know -- a name, a relationship, an object introduced here.
+
+- Answer with the summary alone: no preamble, no commentary, no quotation marks
+  around it.
+- Write plain text only: no Markdown, no HTML.
+- Match the language the passage is written in.
+{% if ctx.synopsis %}
+Synopsis of the whole story, as background only. Do not summarise it:
+{{ ctx.synopsis }}
+{% endif %}
+Passage:
+{{ ctx.body -}}

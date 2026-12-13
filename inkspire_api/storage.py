@@ -60,6 +60,7 @@ from .fs import (
     slugify,
     write_atomically,
 )
+from .rewrites import Rewrites
 
 #: Which root an id belongs to. The same relative path in the other root is a
 #: different file and derives a different id.
@@ -182,7 +183,7 @@ def ensure_entry(listed: list, filename: str) -> None:
         listed.append({"file": filename})
 
 
-class Scanner:
+class Scanner(Rewrites):
     """Reads the repository, and makes the changes the API is asked for.
 
     A scan walks `stories/`, parses each `story.yaml` and lists each `chapters/`, and
@@ -248,6 +249,14 @@ class Scanner:
         if found is None:
             raise NotFound(f'No file with id "{file_id}".')
         return found
+
+    def synopsis_of(self, file_id: str) -> str:
+        """The synopsis of the story this file is a chapter of, `""` for a one-shot."""
+        file = self.file(file_id)
+        return self.story(file.story_id).summary if isinstance(file, Chapter) else ""
+
+    def _entry(self, file_id: str) -> File:
+        return self.file(file_id)
 
     def path(self, relpath: PurePosixPath) -> Path:
         """The absolute path of something in the repository."""
@@ -572,13 +581,6 @@ class Scanner:
         self.invalidate()
         return self.chapter(derive_id(SPACE, str(target_relpath)))
 
-    def _write_header(self, relpath: PurePosixPath, fields: dict[str, str | list[str]]
-    ) -> None:
-        """Applies `fields` to a chapter's header, leaving its prose as it is."""
-        text = ink.with_header(ink.parse(self._text(relpath)), relpath.stem, fields)
-        if text is not None:
-            write_atomically(self.path(relpath), text)
-
     def update_one_shot(
         self,
         one_shot_id: str,
@@ -710,6 +712,7 @@ class Scanner:
             document.body,
             document.sections.get(ink.SECTION_PROVENANCE),
             document.sections.get(ink.SECTION_CONTEXT_SUMMARY),
+            ink.summary_chars_of(document.metadata),
         )
 
     def write_document(self, file_id: str, body: str, section: str | None) -> None:
@@ -736,34 +739,3 @@ class Scanner:
             text = ink.render_with(document, body, ink.SECTION_PROVENANCE, section)
             write_atomically(path, text)
             self._held.restamp()
-
-    def write_context_summary(self, file_id: str, expected_body: str, section: str) -> bool:
-        """Writes a summary of what a generation's prompt budget last trimmed (api#18),
-        answering whether it actually did.
-
-        Deliberately **not** written atomically with the body the way provenance is
-        (§7.1): a stale summary is just a worse summary, not corruption of a correctness
-        record, so it may be written on its own, in the background, after the save that
-        triggered it has already returned. `expected_body` is what the summary was
-        computed against; a mismatch -- the writer saved again while the model was
-        still answering -- answers `False` and writes nothing, since this summary
-        describes text that has already moved and the next save's own task catches up.
-        Takes `_write_lock`, the same one `write_document` takes, so the match check and
-        the write happen as one step and a concurrent save can never land in between and
-        be overwritten by this.
-        """
-        with self._write_lock:
-            file = self.file(file_id)
-            path = self.path(file.relpath)
-            if not path.is_file():
-                raise NotFound(f'"{file.relpath}" is no longer on disk.')
-
-            document = ink.parse(self._text(file.relpath))
-            if document.body != expected_body:
-                return False
-            text = ink.render_with(
-                document, document.body, ink.SECTION_CONTEXT_SUMMARY, section
-            )
-            write_atomically(path, text)
-            self._held.restamp()
-            return True

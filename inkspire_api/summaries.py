@@ -42,18 +42,32 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+
+from fastapi import APIRouter, HTTPException, Request, status
+from fastapi.concurrency import run_in_threadpool
 
 from . import prompt as prompt_lib
 from .context_summary import ContextSummary, dropped, is_due, parse_section, render_section
+from .deps import CurrentUser, SettingsDep
+from .files import NotesDep, ScannerDep
 from .fs import StorageError
-from .llm import LLMError, LLMService, RefusedProvider, UnknownModel
+from .llm import LLMError, LLMService, RefusedProvider, ServiceDep, UnknownModel
 from .notes import NotesScanner
 from .storage import Scanner
 
 logger = logging.getLogger(__name__)
 
+stories_router = APIRouter(prefix="/stories", tags=["stories"])
+notes_router = APIRouter(prefix="/notes", tags=["notes"])
+
+NO_SMALL_MODEL = "No small model is configured."
+EMPTY_FILE = "There is nothing to summarise in an empty file."
+NOTHING_USABLE = "The model answered nothing usable."
+CHANGED = "The file changed while it was being summarised."
+
 SUMMARY_TEMPLATE = "summary.j2"
+FILE_SUMMARY_TEMPLATE = "file_summary.j2"
 
 #: Longest a stored summary may be. One or two sentences, not a second copy of the
 #: region it describes.
@@ -83,6 +97,24 @@ SUMMARY_OUTPUT_TOKENS = 400
 #: UNUSABLE: the model answered, but `clean_summary` found nothing worth storing.
 #: WRITTEN: `outcome.section` holds a fresh section's text, ready to write.
 UNTRIMMED, CURRENT, UNUSABLE, WRITTEN = "untrimmed", "current", "unusable", "written"
+
+
+@dataclasses.dataclass(frozen=True)
+class FileOutcome:
+    """What one call to `summarise_file` decided. `summary` is the text to write into
+    the header, present only for `WRITTEN`."""
+
+    state: str
+    summary: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class FileSummaryContext:
+    """What `file_summary.j2` can render: the file's prose, and the synopsis of the
+    story or folder it is in."""
+
+    body: str
+    synopsis: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,6 +169,19 @@ def assemble_summary(text: str, *, budget: int) -> SummaryContext:
 def render_summary(context: SummaryContext) -> str:
     """Wraps `context` in the summary instructions sent to the model."""
     return prompt_lib.JINJA.get_template(SUMMARY_TEMPLATE).render(ctx=context)
+
+
+def assemble_file_summary(body: str, synopsis: str, *, budget: int) -> FileSummaryContext:
+    """`body` within what `budget` characters leave once `synopsis` has its share, cut
+    at a paragraph boundary with the head kept, as `assemble_summary` keeps it."""
+    return FileSummaryContext(
+        body=prompt_lib.trim_to_head(body, max(budget - len(synopsis), 0)), synopsis=synopsis
+    )
+
+
+def render_file_summary(context: FileSummaryContext) -> str:
+    """Wraps `context` in the instructions for a header summary."""
+    return prompt_lib.JINJA.get_template(FILE_SUMMARY_TEMPLATE).render(ctx=context)
 
 
 def clean_summary(raw: str) -> str:
@@ -196,26 +241,92 @@ async def resummarise(
         # reads.
         return Outcome(UNTRIMMED, dropped_chars)
 
-    if respect_trigger:
-        stored = parse_section(stored_section) if stored_section else None
-        if not is_due(dropped_chars, stored.dropped_chars if stored is not None else 0):
-            return Outcome(CURRENT, dropped_chars)
-
-    rendered = render_summary(assemble_summary(dropped_text, budget=summary_budget(summary_num_ctx)))
-    raw = await service.complete(
-        model,
-        rendered,
+    stored = parse_section(stored_section) if stored_section else None
+    cleaned = await _ask_if_due(
+        dropped_chars,
+        stored.dropped_chars if stored is not None else 0,
+        lambda budget: render_summary(assemble_summary(dropped_text, budget=budget)),
+        service=service,
+        model=model,
+        summary_num_ctx=summary_num_ctx,
         tags=tags,
-        options=service.defaults.overlay(think=False, num_ctx=summary_num_ctx),
-        max_output_tokens=SUMMARY_OUTPUT_TOKENS,
+        respect_trigger=respect_trigger,
     )
-
-    cleaned = clean_summary(raw)
+    if cleaned is None:
+        return Outcome(CURRENT, dropped_chars)
     if not cleaned:
         return Outcome(UNUSABLE, dropped_chars)
 
     section = render_section(ContextSummary(text=cleaned, dropped_chars=dropped_chars))
     return Outcome(WRITTEN, dropped_chars, section)
+
+
+async def _ask_if_due(
+    chars: int,
+    stored_chars: int,
+    render: Callable[[int], str],
+    *,
+    service: LLMService,
+    model: str,
+    summary_num_ctx: int,
+    tags: Collection[str],
+    respect_trigger: bool,
+) -> str | None:
+    """The part both summaries share: the trigger, the model call and the cleanup.
+
+    `chars` is the length of what is summarised and `stored_chars` the length the stored
+    summary was made from. `render` answers the prompt for a character budget. Answers
+    `None` when no call is due, `""` when the model answered nothing usable.
+    """
+    if respect_trigger and not is_due(chars, stored_chars):
+        return None
+    raw = await service.complete(
+        model,
+        render(summary_budget(summary_num_ctx)),
+        tags=tags,
+        options=service.defaults.overlay(think=False, num_ctx=summary_num_ctx),
+        max_output_tokens=SUMMARY_OUTPUT_TOKENS,
+    )
+    return clean_summary(raw)
+
+
+async def summarise_file(
+    body: str,
+    synopsis: str,
+    stored_chars: int,
+    *,
+    service: LLMService,
+    model: str,
+    summary_num_ctx: int,
+    tags: Collection[str],
+    respect_trigger: bool = True,
+) -> FileOutcome:
+    """Decides whether `body` needs a fresh header `summary:` (api#65) and, where it
+    does, asks for and cleans one.
+
+    `stored_chars` is the header's `summary_chars:`. The trigger is `is_due` applied to
+    the whole body's length, so the first summary is made at `MIN_TRIGGER_CHARS`.
+    `respect_trigger=False` summarises any body that is not empty.
+
+    Reads and writes nothing, and raises as `resummarise` does.
+    """
+    if not body.strip():
+        return FileOutcome(UNTRIMMED)
+    cleaned = await _ask_if_due(
+        len(body),
+        stored_chars,
+        lambda budget: render_file_summary(assemble_file_summary(body, synopsis, budget=budget)),
+        service=service,
+        model=model,
+        summary_num_ctx=summary_num_ctx,
+        tags=tags,
+        respect_trigger=respect_trigger,
+    )
+    if cleaned is None:
+        return FileOutcome(CURRENT)
+    if not cleaned:
+        return FileOutcome(UNUSABLE)
+    return FileOutcome(WRITTEN, cleaned)
 
 
 async def update(
@@ -266,3 +377,130 @@ async def update(
         scanner.write_context_summary(file_id, document.body, outcome.section)
     except StorageError:
         logger.exception("could not write the context summary for %s", file_id)
+
+
+async def update_file_summary(
+    scanner: Scanner | NotesScanner,
+    file_id: str,
+    *,
+    service: LLMService,
+    model: str,
+    summary_num_ctx: int,
+    tags: Collection[str],
+) -> None:
+    """The background task's second pass (api#65): writes a new header `summary:` where
+    one is due. Every failure is logged and swallowed, as `update`'s are."""
+    try:
+        document = scanner.read_document(file_id)
+        synopsis = scanner.synopsis_of(file_id)
+    except StorageError:
+        logger.exception("could not read %s for a summary", file_id)
+        return
+
+    try:
+        outcome = await summarise_file(
+            document.body,
+            synopsis,
+            document.summary_chars,
+            service=service,
+            model=model,
+            summary_num_ctx=summary_num_ctx,
+            tags=tags,
+        )
+    except (LLMError, UnknownModel, RefusedProvider):
+        logger.exception("the summary call failed for %s", file_id)
+        return
+
+    if outcome.summary is None:
+        return
+
+    try:
+        scanner.write_file_summary(file_id, document.body, outcome.summary, len(document.body))
+    except StorageError:
+        logger.exception("could not write the summary for %s", file_id)
+
+
+async def _summarise_now(
+    scanner: Scanner | NotesScanner,
+    file_id: str,
+    *,
+    request: Request,
+    user: CurrentUser,
+    service: ServiceDep,
+    settings: SettingsDep,
+) -> dict:
+    """Shared body of both routes: a new header `summary:` whatever the trigger says,
+    written and answered."""
+    model = settings.llm_small_model
+    if model is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, NO_SMALL_MODEL)
+
+    document = scanner.read_document(file_id)
+    if not document.body.strip():
+        raise HTTPException(status.HTTP_409_CONFLICT, EMPTY_FILE)
+    entry = scanner.file(file_id) if isinstance(scanner, Scanner) else scanner.note(file_id)
+    try:
+        service.check_allowed(model, entry.tags)
+    except UnknownModel as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
+    except RefusedProvider as error:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(error)) from error
+    if not request.app.state.summary_limiter.consume(user.email):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many requests")
+
+    try:
+        outcome = await summarise_file(
+            document.body,
+            scanner.synopsis_of(file_id),
+            document.summary_chars,
+            service=service,
+            model=model,
+            summary_num_ctx=settings.llm_summary_num_ctx,
+            tags=entry.tags,
+            respect_trigger=False,
+        )
+    except UnknownModel as error:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
+    except LLMError as error:
+        raise HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, str(error)) from error
+
+    if outcome.summary is None:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, NOTHING_USABLE)
+    written = await run_in_threadpool(
+        scanner.write_file_summary, file_id, document.body, outcome.summary, len(document.body)
+    )
+    if not written:
+        raise HTTPException(status.HTTP_409_CONFLICT, CHANGED)
+    return {"summary": outcome.summary}
+
+
+@stories_router.post("/file/{file_id}/summary")
+async def summarise_story_file(
+    file_id: str,
+    *,
+    request: Request,
+    user: CurrentUser,
+    scanner: ScannerDep,
+    service: ServiceDep,
+    settings: SettingsDep,
+) -> dict:
+    """Rewrites a chapter's or a one-shot's header summary from its whole text."""
+    return await _summarise_now(
+        scanner, file_id, request=request, user=user, service=service, settings=settings
+    )
+
+
+@notes_router.post("/file/{file_id}/summary")
+async def summarise_note(
+    file_id: str,
+    *,
+    request: Request,
+    user: CurrentUser,
+    notes: NotesDep,
+    service: ServiceDep,
+    settings: SettingsDep,
+) -> dict:
+    """The same, for a note."""
+    return await _summarise_now(
+        notes, file_id, request=request, user=user, service=service, settings=settings
+    )

@@ -23,10 +23,11 @@ story repository, though, so the answer is reconciled and the file is left stale
 until the next ordinary save persists it. The notes root has no history at all — it is
 not a repository — so a paragraph it cannot account for resets.
 
-**A `PUT` also schedules a background context-summary call (api#18)**, when
-`INKSPIRE_LLM_SMALL_MODEL` is configured: `summaries.update` runs after the response has
-already been sent, and may write a fresh `ink:context_summary` section a few seconds
-later. This is the one section ever written outside the body's own atomic write
+**A `PUT` also schedules background summary calls**, when `INKSPIRE_LLM_SMALL_MODEL` is
+configured: after the response has been sent, `summaries.update` may write a fresh
+`ink:context_summary` section (api#18) and `summaries.update_file_summary` a new header
+`summary:` (api#65). The context summary is the one section ever written outside the
+body's own atomic write
 (`summaries.py` and `docs/ink_format.md`'s "Two rules" have why that is safe here and
 nowhere else), which is why it is scheduled from this module rather than left to the
 generate route that reads it back.
@@ -159,13 +160,14 @@ def _schedule_summary(
     service: ServiceDep,
     settings: SettingsDep,
 ) -> None:
-    """Schedules `summaries.update` for `file_id` after this response is sent, unless
-    one of four things says not to (api#18): no small model is configured, one is
-    already running for this file, the small model's provider refuses one of the file's
-    tags, or this account's own summary rate budget
+    """Schedules `summaries.update` and `summaries.update_file_summary` for `file_id`
+    after this response is sent, unless one of four things says not to (api#18): no
+    small model is configured, a run is already going for this file, the small model's
+    provider refuses one of the file's tags, or this account's own summary rate budget
     (`app.state.summary_limiter`, separate from generation's own) is spent. Each of
     these skips silently -- there is no response left to answer a refusal into, and
-    the next save's own call catches up regardless.
+    the next save's own call catches up regardless. One save takes one allowance from
+    that budget, for both passes.
     """
     model = settings.llm_small_model
     if model is None or file_id in _SUMMARIZING:
@@ -191,6 +193,14 @@ def _schedule_summary(
                 service=service,
                 model=model,
                 prompt_budget=prompt_budget,
+                summary_num_ctx=summary_num_ctx,
+                tags=tags,
+            )
+            await summaries.update_file_summary(
+                scanner,
+                file_id,
+                service=service,
+                model=model,
                 summary_num_ctx=summary_num_ctx,
                 tags=tags,
             )

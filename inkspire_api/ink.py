@@ -86,7 +86,7 @@ SECTION_CONTEXT_SUMMARY = "context_summary"
 KNOWN_SECTIONS = (SECTION_META, SECTION_BODY, SECTION_PROVENANCE, SECTION_CONTEXT_SUMMARY)
 
 #: The header keys this module reads. Any other is kept but not understood.
-KNOWN_KEYS = ("title", "status", "summary", "tags")
+KNOWN_KEYS = ("title", "status", "summary", "summary_chars", "tags")
 
 #: The longest a tag may be.
 MAX_TAG_LENGTH = 32
@@ -304,6 +304,13 @@ def tags_of(metadata: dict) -> tuple[str, ...]:
         return tuple(normalise_tags(value))
     except ValueError:
         return ()
+
+
+def summary_chars_of(metadata: dict) -> int:
+    """The body's length when the header's `summary:` was generated, or `0` where the
+    header records none, or something that is not a whole number."""
+    value = metadata.get("summary_chars")
+    return value if isinstance(value, int) else 0
 
 
 def header_fields(

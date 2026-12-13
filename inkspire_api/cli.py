@@ -64,6 +64,8 @@ from . import (
 from .db import get_sessionmaker
 from .fs import StorageError, write_atomically
 from .llm import GenerationOptions, LLMError, LLMService, PromptMeasure, RefusedProvider, UnknownModel
+from .notes import MANIFEST as FOLDER_MANIFEST
+from .notes import read_manifest as read_folder_manifest
 from .models import MAX_EMAIL_LENGTH, RefreshToken, User, utcnow
 from .security import hash_password
 from .settings import SecretNotConfigured, Settings, get_settings
@@ -1479,6 +1481,61 @@ async def run_summary_pass(
         sections[ink.SECTION_CONTEXT_SUMMARY] = outcome.section
 
 
+async def run_file_summary_pass(
+    path: Path,
+    document: ink.Document,
+    settings: Settings,
+    *,
+    svc: LLMService | None,
+    model: str | None,
+    summary_num_ctx: int,
+    dry_run: bool,
+    header_printed: bool,
+    counts: Counter[str],
+    metadata: dict,
+) -> None:
+    """Writes a new header summary into `metadata` for one file, whatever the size
+    trigger says (api#65). A dry run only reports it, and calls no model."""
+    if not document.body.strip():
+        return
+    if not header_printed:
+        typer.secho(shown(path))
+
+    if dry_run:
+        typer.secho("  header summary  would summarise", fg=typer.colors.YELLOW)
+        counts["file_summary_due"] += 1
+        return
+
+    assert svc is not None and model is not None  # gated by the caller
+    try:
+        outcome = await summaries.summarise_file(
+            document.body,
+            synopsis_beside(path, settings),
+            ink.summary_chars_of(document.metadata),
+            service=svc,
+            model=model,
+            summary_num_ctx=summary_num_ctx,
+            tags=ink.tags_of(document.metadata),
+            respect_trigger=False,
+        )
+    except RefusedProvider as error:
+        typer.secho(f"  header summary  skipped: {error}", fg=typer.colors.YELLOW)
+        counts["refused"] += 1
+        return
+    except (LLMError, UnknownModel) as error:
+        typer.secho(f"  header summary  provider error: {error}", fg=typer.colors.RED)
+        counts["failed"] += 1
+        return
+
+    if outcome.summary is None:
+        typer.secho("  header summary  model answered nothing usable", fg=typer.colors.RED)
+        return
+    typer.secho("  header summary  summarised", fg=typer.colors.GREEN)
+    counts["file_summarised"] += 1
+    metadata["summary"] = outcome.summary
+    metadata["summary_chars"] = len(document.body)
+
+
 async def maintain_one(
     path: Path,
     settings: Settings,
@@ -1532,12 +1589,41 @@ async def maintain_one(
             path=path,
         )
 
-    if dry_run or sections == document.sections:
+    metadata = dict(document.metadata)
+    if "file-summaries" in passes:
+        await run_file_summary_pass(
+            path,
+            document,
+            settings,
+            svc=svc,
+            model=model,
+            summary_num_ctx=summary_num_ctx,
+            dry_run=dry_run,
+            header_printed=header_printed,
+            counts=counts,
+            metadata=metadata,
+        )
+
+    if dry_run or (sections == document.sections and metadata == document.metadata):
         return counts
 
-    write_atomically(path, ink.render(document.metadata, document.body, sections))
+    write_atomically(path, ink.render(metadata, document.body, sections))
     counts["written"] += 1
     return counts
+
+
+def synopsis_beside(path: Path, settings: Settings) -> str:
+    """The synopsis of the story, or the context of the notes folder, that `path` is in.
+
+    Read from the manifest beside it, since this command works on paths rather than on a
+    scan. `""` for a one-shot and a note at the root, which have neither.
+    """
+    directory = path.resolve().parent
+    if directory.name == CHAPTERS:
+        return str(read_manifest(directory.parent / MANIFEST).get("synopsis") or "")
+    if directory.parent == settings.files_root.resolve():
+        return str(read_folder_manifest(directory / FOLDER_MANIFEST).get("context") or "")
+    return ""
 
 
 async def maintain_all(
@@ -1600,6 +1686,16 @@ def maintenance(
             "--summaries", help="Only resummarise dropped context. Bypasses the usual staleness check."
         ),
     ] = False,
+    file_summaries: Annotated[
+        bool,
+        typer.Option(
+            "--file-summaries",
+            help=(
+                "Rewrite every file's header summary from its whole text, replacing what "
+                "is there. Runs only when named."
+            ),
+        ),
+    ] = False,
     generated: Annotated[
         bool,
         typer.Option(
@@ -1660,6 +1756,11 @@ def maintenance(
     """Regenerate every derived section a `.ink` file carries.
 
     Two passes, selected by `--provenance`/`--summaries`; naming neither runs both.
+    A third, `--file-summaries`, runs only when named.
+
+    **Header summaries** (`--file-summaries`). Rewrites the `summary:` of every file that
+    has any text, one model call each, whatever the size trigger says. It replaces a
+    summary written by hand, which is why naming no pass leaves it out.
 
     **Provenance.** A paragraph edited by hand no longer hashes to the key its runs are
     stored under, so those runs describe prose that is no longer there. Recomputing the
@@ -1699,11 +1800,12 @@ def maintenance(
     """
     if generated and not provenance_only:
         fail("--generated applies to the provenance pass: give --provenance with it.")
-    passes = {
-        name
-        for name, chosen in (("provenance", provenance_only), ("summaries", summaries_only))
-        if chosen
-    } or {"provenance", "summaries"}
+    named = (
+        ("provenance", provenance_only),
+        ("summaries", summaries_only),
+        ("file-summaries", file_summaries),
+    )
+    passes = {name for name, chosen in named if chosen} or {"provenance", "summaries"}
 
     settings = get_settings()
     roots = [root for root in (settings.data_root, settings.files_root) if root.is_dir()]
@@ -1713,8 +1815,9 @@ def maintenance(
         return
 
     chosen_model = model or settings.llm_small_model
-    if "summaries" in passes and chosen_model is None:
-        if summaries_only:
+    needing_model = passes & {"summaries", "file-summaries"}
+    if needing_model and chosen_model is None:
+        if summaries_only or file_summaries:
             fail("No model given and INKSPIRE_LLM_SMALL_MODEL is unset.")
         typer.secho(
             "[WARNING] No model given and INKSPIRE_LLM_SMALL_MODEL is unset -- "
@@ -1722,9 +1825,9 @@ def maintenance(
             fg=typer.colors.YELLOW,
             err=True,
         )
-        passes = passes - {"summaries"}
+        passes, needing_model = passes - needing_model, set()
 
-    svc = service(think=False) if ("summaries" in passes and not dry_run) else None
+    svc = service(think=False) if (needing_model and not dry_run) else None
     if svc is not None and verbose:
         svc.call_log = CALL_LOG
         typer.secho(f"Logging model calls to {CALL_LOG}.", err=True)
@@ -1756,9 +1859,17 @@ def maintenance(
         )
         + f"{resummarised} {'due for a new summary' if dry_run else 'resummarised'}."
     )
+    if "file-summaries" in passes:
+        headers = counts["file_summary_due"] if dry_run else counts["file_summarised"]
+        summary += f" Header summaries: {headers} {'to write' if dry_run else 'written'}."
 
     if dry_run:
-        if counts["stale"] or counts["summary_due"] or counts["unrecorded"]:
+        if (
+            counts["stale"]
+            or counts["summary_due"]
+            or counts["file_summary_due"]
+            or counts["unrecorded"]
+        ):
             typer.secho(
                 f"{summary} Nothing written; omit --dry-run to apply.",
                 fg=typer.colors.YELLOW,

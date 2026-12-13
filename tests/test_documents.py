@@ -525,10 +525,10 @@ def test_a_second_save_too_soon_after_does_not_call_again(
 
     summary_client.handlers["handler"] = handler
     summary_client.put(f"/api/stories/file/{chapter}/document", json={"body": LONG_BODY})
-    assert len(calls) == 1
+    assert len(calls) == 2  # the context summary and the header summary
 
     summary_client.put(f"/api/stories/file/{chapter}/document", json={"body": LONG_BODY})
-    assert len(calls) == 1  # unchanged: the second save was skipped
+    assert len(calls) == 2  # unchanged: the second save was skipped
 
 
 def test_the_summary_rate_budget_is_separate_from_generations(

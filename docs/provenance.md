@@ -183,7 +183,9 @@ The command is what persists a recovery without the writer saving. It is one of 
 (`--provenance`, below; `--summaries` is api#18's own context summary, `docs/prompt.md`'s "A
 third prompt" section) a single command runs — naming neither runs both — because both are
 the same shape: a `.ink` file carries a section derived from its body, and something has to
-regenerate it when the thing it was derived from has moved on. `ink reclassify` was this
+regenerate it when the thing it was derived from has moved on. A third pass,
+`--file-summaries` (api#65), rewrites every file's header `summary:` and runs only when named,
+since it replaces summaries written by hand. `ink reclassify` was this
 command's name while there was only the one pass; api#27 broadened it and the name followed.
 
 ```

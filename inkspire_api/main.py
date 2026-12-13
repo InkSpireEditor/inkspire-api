@@ -26,6 +26,7 @@ from . import (
     llm,
     lore,
     repository,
+    summaries,
     timelines,
     titles,
 )
@@ -163,6 +164,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api.include_router(files.notes_router)
     api.include_router(documents.stories_router)
     api.include_router(documents.notes_router)
+    api.include_router(summaries.stories_router)
+    api.include_router(summaries.notes_router)
     # Both hang off a story, so their paths sit under the stories router's prefix
     # without being part of it: what they serve is authored by hand and read-only.
     api.include_router(timelines.router)

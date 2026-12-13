@@ -48,6 +48,7 @@ from .fs import (
     slugify,
     write_atomically,
 )
+from .rewrites import Rewrites
 
 #: Which root an id belongs to. The same relative path under the stories is a
 #: different file and derives a different id.
@@ -109,7 +110,7 @@ def folder_document(slug: str, name: str, summary: str) -> dict:
     return document
 
 
-class NotesScanner:
+class NotesScanner(Rewrites):
     """Reads this space, and makes the changes the API is asked for.
 
     A scan lists the root and each folder in it. The result is held until the files, a
@@ -142,6 +143,11 @@ class NotesScanner:
         if folder is None:
             raise NotFound(f'No folder with id "{folder_id}".')
         return folder
+
+    def synopsis_of(self, file_id: str) -> str:
+        """The context of the folder this note is in, `""` for a note at the root."""
+        folder_id = self.note(file_id).folder_id
+        return self.folder(folder_id).summary if folder_id is not None else ""
 
     def note(self, note_id: str) -> Note:
         """The note with that id, or `NotFound`."""
@@ -388,18 +394,14 @@ class NotesScanner:
         self.invalidate()
         return self.note(derive_id(SPACE, str(target_relpath)))
 
-    def _write_header(self, relpath: PurePosixPath, fields: dict[str, str | list[str]]
-    ) -> None:
-        """Applies `fields` to a file's header, leaving its prose as it is."""
-        text = ink.with_header(ink.parse(self._text(relpath)), relpath.stem, fields)
-        if text is not None:
-            write_atomically(self.path(relpath), text)
-
     def delete_note(self, note_id: str) -> None:
         """Deletes a note's file."""
         note = self.note(note_id)
         self.path(note.relpath).unlink(missing_ok=True)
         self.invalidate()
+
+    def _entry(self, file_id: str) -> File:
+        return self.note(file_id)
 
     # --- content -----------------------------------------------------------
 
@@ -420,6 +422,7 @@ class NotesScanner:
             document.body,
             document.sections.get(ink.SECTION_PROVENANCE),
             document.sections.get(ink.SECTION_CONTEXT_SUMMARY),
+            ink.summary_chars_of(document.metadata),
         )
 
     def write_document(self, file_id: str, body: str, section: str | None) -> None:
@@ -439,34 +442,3 @@ class NotesScanner:
             text = ink.render_with(document, body, ink.SECTION_PROVENANCE, section)
             write_atomically(path, text)
             self._held.restamp()
-
-    def write_context_summary(self, file_id: str, expected_body: str, section: str) -> bool:
-        """Writes a summary of what a generation's prompt budget last trimmed (api#18),
-        answering whether it actually did.
-
-        Deliberately **not** written atomically with the body the way provenance is
-        (§7.1): a stale summary is just a worse summary, not corruption of a correctness
-        record, so it may be written on its own, in the background, after the save that
-        triggered it has already returned. `expected_body` is what the summary was
-        computed against; a mismatch -- the writer saved again while the model was
-        still answering -- answers `False` and writes nothing, since this summary
-        describes text that has already moved and the next save's own task catches up.
-        Takes `_write_lock`, the same one `write_document` takes, so the match check and
-        the write happen as one step and a concurrent save can never land in between and
-        be overwritten by this.
-        """
-        with self._write_lock:
-            note = self.note(file_id)
-            path = self.path(note.relpath)
-            if not path.is_file():
-                raise NotFound(f'"{note.relpath}" is no longer on disk.')
-
-            document = ink.parse(self._text(note.relpath))
-            if document.body != expected_body:
-                return False
-            text = ink.render_with(
-                document, document.body, ink.SECTION_CONTEXT_SUMMARY, section
-            )
-            write_atomically(path, text)
-            self._held.restamp()
-            return True

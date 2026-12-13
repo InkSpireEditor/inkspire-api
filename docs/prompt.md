@@ -648,6 +648,36 @@ API is a deletion of the old path and an addition of the new one in git; committ
 file commits the addition, and the deletion stays a change in the git panel. Committing a new
 chapter does not commit its story's `story.yaml` either.
 
+## A header summary of the whole file (api#65)
+
+The `summary:` in a file's `ink:meta` header is also written by the small model, from the whole
+file. It is a second use of the sequence above: `summaries.summarise_file` shares the trigger,
+the call and the cleanup with `resummarise`, and differs in what it reads and where it writes.
+
+| | Context summary (api#18) | Header summary (api#65) |
+|---|---|---|
+| Input | what a generation's trim drops | the whole body, with the synopsis as background |
+| Trigger length | the dropped characters | the body's characters, against `summary_chars:` |
+| Template | `summary.j2` | `file_summary.j2` |
+| Written to | the `ink:context_summary` section | `summary:` and `summary_chars:` in the header |
+
+The synopsis is the story's, or the notes folder's context. A one-shot and a note at the root
+have none. The body is cut, head kept, only where it is longer than what `summary_budget` leaves
+once the synopsis has its share.
+
+A save schedules both passes in one background task, which takes one allowance from
+`summary_limiter`. The first header summary is made when a body reaches `MIN_TRIGGER_CHARS`
+(2000), the next when its length has roughly doubled or halved. It replaces whatever `summary:`
+holds, a summary written by hand included. The write is refused if the body has changed during
+the call.
+
+`POST .../file/{id}/summary` and `inkspire ink maintenance --file-summaries` ignore the trigger.
+The command runs this pass only when it is named, since it replaces every summary written by
+hand.
+
+Writing the header changes the file, so a file committed just after a save can show as changed
+again.
+
 ## Providers that refuse a file's tags
 
 A provider in `config/providers.yaml` may list `refused_tags`. A file whose `ink:meta` carries

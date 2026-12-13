@@ -250,5 +250,17 @@
       ],
       "prompt": "You are helping a writer commit changes to the repository that holds their stories.\n\nPropose a commit message for the staged changes listed below. Write one line,\n\"<Kind>: <what>\", naming the files that changed rather than describing what\nhappens in the story.\n\nThe kinds are:\n- Added: a new chapter or one-shot\n- Updated: prose written or rewritten in an existing file\n- Fixup: small corrections: typos, punctuation, a word changed here and there\n- Removed: a chapter or one-shot deleted\n- Renamed: a file renamed, its prose unchanged\n- Reordered: only the chapter order in a story's manifest changed\n\nName a chapter as \"chapter N of <story>\", and say in a few words what was done to\nit when that is clear from its diff. For example:\n- Updated: chapter 4 of Example Story\n- Fixup: typos in chapter 2 of Example Story\n- Added: chapter 3 of Example Story, and updated chapter 2\n\nWhen the changes are of several kinds, start with the kind of the largest change\nand name the other files after it, as in the last example. A story's manifest\nchanges whenever a chapter is added, removed or moved: mention it only when\nnothing else changed.\n\n- Name each file as the list below labels it, never by its path.\n- Answer with the message alone: no preamble, no commentary, no quotation marks\n  around it, and no alternatives.\n- Write plain text on one line, with no full stop at the end.\n\nStaged changes:\n- renamed stories/example/chapters/02.ink -> stories/example/chapters/02-river.ink: chapter 2 of Example Story (titled \"The River\")\n- modified stories/example/chapters/03.ink: chapter 3 of Example Story (titled \"The Guild\")\n- deleted stories/example/chapters/05.ink\n- added notes.txt\n\nstories/example/chapters/02-river.ink\n@@ -3 +3,3 @@\n He did not see her come in.\n+\n+The bell rang a third time.\n\nNot shown:\n- stories/example/chapters/03.ink"
     }
+  },
+  "file_summary": {
+    "plain": {
+      "body": "Jane Doe walks to the mill.",
+      "synopsis": "",
+      "prompt": "You are helping a writer keep track of their own story.\n\nBelow is one of its files. Summarise what happens in it, or what it is about, in one\nparagraph: who is in it, where it is, and any fact a later part of the story would need to\nknow -- a name, a relationship, an object introduced here.\n\n- Answer with the summary alone: no preamble, no commentary, no quotation marks\n  around it.\n- Write plain text only: no Markdown, no HTML.\n- Match the language the passage is written in.\n\nPassage:\nJane Doe walks to the mill."
+    },
+    "with_synopsis": {
+      "body": "Jane Doe walks to the mill.",
+      "synopsis": "A mill by a river.",
+      "prompt": "You are helping a writer keep track of their own story.\n\nBelow is one of its files. Summarise what happens in it, or what it is about, in one\nparagraph: who is in it, where it is, and any fact a later part of the story would need to\nknow -- a name, a relationship, an object introduced here.\n\n- Answer with the summary alone: no preamble, no commentary, no quotation marks\n  around it.\n- Write plain text only: no Markdown, no HTML.\n- Match the language the passage is written in.\n\nSynopsis of the whole story, as background only. Do not summarise it:\nA mill by a river.\n\nPassage:\nJane Doe walks to the mill."
+    }
   }
 }
