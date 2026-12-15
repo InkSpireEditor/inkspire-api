@@ -334,7 +334,12 @@ def test_a_chat_completions_event_carries_its_delta() -> None:
 def test_a_chat_completions_reasoning_chunk_contributes_no_text() -> None:
     """A thinking model emits reasoning on its own field; it is not part of the story."""
     line = 'data: {"choices":[{"delta":{"content":"","reasoning":"hmm"}}]}'
-    assert sse_event(line) == llm.Event("", None)
+    assert sse_event(line) == llm.Event("", None, "hmm")
+
+
+def test_reasoning_content_is_read_as_reasoning_too() -> None:
+    line = 'data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}'
+    assert sse_event(line) == llm.Event("", None, "hmm")
 
 
 def test_the_terminator_and_keep_alives_decode_to_nothing() -> None:
@@ -356,7 +361,7 @@ def test_a_native_event_carries_its_message_content() -> None:
 
 def test_native_thinking_contributes_no_text() -> None:
     line = '{"message":{"content":"","thinking":"working on it"},"done":false}'
-    assert native_event(line) == llm.Event("", None)
+    assert native_event(line) == llm.Event("", None, "working on it")
 
 
 def test_a_native_done_reason_is_carried_out_of_the_event() -> None:

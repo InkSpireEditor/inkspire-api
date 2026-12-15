@@ -1,6 +1,6 @@
 # Routes
 
-Every route the API serves, 53 in all, with what it takes, what it answers and how it fails. The
+Every route the API serves, 57 in all, with what it takes, what it answers and how it fails. The
 routers are in `inkspire_api/`: `main.py` (`/api/me`), `auth.py`, `files.py`, `documents.py`, `activity.py`, `llm.py`, `titles.py`,
 `completions.py`, `timelines.py`, `lore.py`, `repository.py` and `commit_messages.py`. This document lists what those
 files declare, and `tests/test_routes_doc.py` fails if a route is added or removed without this
@@ -112,6 +112,29 @@ field of a pair without the other is refused. The events are `{"delta": "<text>"
 a failure is a status: 403 for a provider that refuses a tag the file carries, 422 for an unknown model or a cursor out of range or inverted, 429 over 20
 generations per minute per account, 500 for a provider that cannot be reached. Nothing is written
 to the file. The prompt is described in [`prompt.md`](prompt.md).
+
+A conversation about a file, with the model, on both roots:
+
+| Route | Takes | Answers |
+|---|---|---|
+| `GET /api/stories/file/{file_id}/chat/context`, `GET /api/notes/file/{file_id}/chat/context` | | `{"message": "<text>", "parts": ["synopsis"?, "summary"?]}`: the opening message a chat about this file starts from, and which optional parts it holds. 404 for an unknown file |
+| `POST /api/stories/file/{file_id}/chat`, `POST /api/notes/file/{file_id}/chat` | see below | `text/event-stream` |
+
+The body of `chat` is `{"model", "messages"}` and, optionally, `think`, `temperature` (0 to 2) and
+`num_ctx`, each overriding the server's setting for this request alone. `messages` holds 1 to 200
+items of `{"role": "user" or "assistant", "content"}`, oldest first, each content 1 to 20 000
+characters; the first and the last are the writer's. A malformed body is a 400. The server puts
+a `system` message before them: a fixed prompt about discussing a novel with the writer, then the
+story's synopsis or the notes folder's context, then the file's header `summary:`, each only when
+there is one. The file's body is not sent. With `num_ctx` set, the oldest messages are left out,
+a writer's message with its answer, until the opening message and the rest fit in `num_ctx`
+tokens less 1024 for the answer; the last message is always sent. The events are `{"dropped": n}`
+first, the number of messages left out, then `{"thinking": "<text>"}` for the model's reasoning
+and `{"delta": "<text>"}` for its answer, then `[DONE]`; `{"error": "<text>"}` if the provider
+fails after the stream has started. Before any event, a failure is a status: 403 for a provider
+that refuses a tag the file carries, 404 for an unknown file, 422 for an unknown model, 429 over
+the generation limit, which `chat` shares, 500 for a provider that cannot be reached. Nothing is
+written, and the server holds no conversation.
 
 Two shorter calls answer in one response:
 

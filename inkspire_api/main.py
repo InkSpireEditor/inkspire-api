@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from . import (
     activity,
     auth,
+    chat,
     commit_messages,
     completions,
     documents,
@@ -174,6 +175,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api.include_router(llm.router)
     api.include_router(llm.stories_router)
     api.include_router(llm.notes_router)
+    api.include_router(chat.stories_router)
+    api.include_router(chat.notes_router)
     api.include_router(titles.router)
     api.include_router(completions.stories_router)
     api.include_router(completions.notes_router)

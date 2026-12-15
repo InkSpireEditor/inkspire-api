@@ -410,6 +410,49 @@ class LLMService:
         except httpx.HTTPError as error:
             raise LLMError(f"Provider is unreachable: {error}") from error
 
+    async def chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        tags: Collection[str],
+        options: GenerationOptions | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Yields the events of an answer to `messages`, each `{"role", "content"}`,
+        as the provider produces them (api#60).
+
+        An event carries answer text in `content` or reasoning in `thinking`, never
+        both empty. Unlike `stream`, nothing here is rendered from a template: the
+        caller built the messages, the opening `system` one included. `options` and
+        `tags` are as in `stream`; `prompt_budget`, `prefix_share` and
+        `send_selection` have no meaning here and are not read.
+
+        Raises as `stream` does, apart from the cursor errors.
+        """
+        self.check_allowed(model, tags)
+        config, name = self.parse_model(model)
+        native = config.protocol is Protocol.ollama
+        resolved = options if options is not None else self.defaults
+        payload = self._chat_payload(
+            name, messages, native=native, options=resolved, stream=True
+        )
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport
+            ) as client:
+                async with client.stream(
+                    "POST",
+                    _chat_url(config, native=native),
+                    headers=headers(config),
+                    json=payload,
+                ) as response:
+                    await _raise_for_status(response)
+                    async for event in _decoded(response, native=native):
+                        yield event
+        except httpx.HTTPError as error:
+            raise LLMError(f"Provider is unreachable: {error}") from error
+
     async def complete(
         self,
         model: str,
@@ -446,7 +489,7 @@ class LLMService:
 
         payload = self._chat_payload(
             name,
-            prompt,
+            user_message(prompt),
             native=native,
             options=resolved,
             stream=False,
@@ -496,7 +539,8 @@ class LLMService:
             raise LLMError("Only a provider on the ollama protocol reports token counts.")
         resolved = options if options is not None else self.defaults
         payload = self._chat_payload(
-            name, rendered, native=True, options=resolved, stream=False, max_output_tokens=1
+            name, user_message(rendered), native=True, options=resolved, stream=False,
+            max_output_tokens=1,
         )
         base = config.url.rstrip("/")
         try:
@@ -580,19 +624,22 @@ class LLMService:
             summary=summary,
         )
         rendered = prompt_lib.render(context)
-        return self._chat_payload(model, rendered, native=native, options=options, stream=True)
+        return self._chat_payload(
+            model, user_message(rendered), native=native, options=options, stream=True
+        )
 
     def _chat_payload(
         self,
         model: str,
-        rendered: str,
+        messages: list[dict[str, str]],
         *,
         native: bool,
         options: GenerationOptions,
         stream: bool,
         max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
-        """The provider payload for one already-rendered prompt.
+        """The provider payload for `messages`, each `{"role", "content"}`: one user
+        message holding an already-rendered prompt for every call but `chat`.
 
         `stream` is `True` from `_payload` (a generation) and `False` from
         `complete` (a one-shot answer) -- the only difference between the two call
@@ -607,7 +654,6 @@ class LLMService:
         parameter here rather than a `GenerationOptions` field -- see
         `docs/prompt.md`'s "A third prompt" section.
         """
-        messages = [{"role": "user", "content": rendered}]
         if not native:
             payload: dict[str, Any] = {
                 "model": model,
@@ -640,15 +686,24 @@ class LLMService:
         return payload
 
 
-class Event(NamedTuple):
-    """One decoded chunk: text to append, and why generation stopped if it did.
+def user_message(text: str) -> list[dict[str, str]]:
+    """`text` as the one message a generation, a title, a summary or a completion sends."""
+    return [{"role": "user", "content": text}]
 
-    Reasoning is deliberately not carried. A model that thinks emits it on a separate
-    field, and it is not part of what the writer is composing.
+
+class Event(NamedTuple):
+    """One decoded chunk: text to append, why generation stopped if it did, and the
+    model's reasoning if the chunk carries any.
+
+    `stream` (a generation) never yields `thinking`: reasoning is not part of what
+    the writer is composing. `chat` yields it beside the answer, for the panel to
+    show collapsed. A provider sends it in `message.thinking` (Ollama) or in
+    `delta.reasoning_content` or `delta.reasoning` (chat-completions).
     """
 
     content: str = ""
     done_reason: str | None = None
+    thinking: str = ""
 
 
 async def _raise_for_status(response: httpx.Response) -> None:
@@ -658,9 +713,10 @@ async def _raise_for_status(response: httpx.Response) -> None:
         raise LLMError(f"Provider returned HTTP {response.status_code}: {detail[:500]}")
 
 
-async def _events(response: httpx.Response, *, native: bool) -> AsyncGenerator[str, None]:
-    """Decodes `response`'s lines into content chunks, in whichever protocol `native`
-    selects, raising if the model spent its whole context window thinking.
+async def _decoded(response: httpx.Response, *, native: bool) -> AsyncGenerator[Event, None]:
+    """Decodes `response`'s lines into events carrying text or reasoning, in
+    whichever protocol `native` selects, raising if the model spent its whole
+    context window thinking.
 
     Extracted out of `stream` so the decode loop's own locals -- the line, the
     decoded event, and the two flags tracking whether anything was produced and why
@@ -675,7 +731,8 @@ async def _events(response: httpx.Response, *, native: bool) -> AsyncGenerator[s
         reason = event.done_reason or reason
         if event.content:
             produced = True
-            yield event.content
+        if event.content or event.thinking:
+            yield event
 
     if not produced and reason == "length":
         # The model spent its whole context window on reasoning and never answered.
@@ -685,6 +742,13 @@ async def _events(response: httpx.Response, *, native: bool) -> AsyncGenerator[s
             "The model reached its context limit while thinking and wrote "
             "nothing. Disable thinking for it, or raise INKSPIRE_LLM_NUM_CTX."
         )
+
+
+async def _events(response: httpx.Response, *, native: bool) -> AsyncGenerator[str, None]:
+    """The text of `_decoded`'s events alone: a generation discards reasoning."""
+    async for event in _decoded(response, native=native):
+        if event.content:
+            yield event.content
 
 
 def sse_event(line: str) -> Event | None:
@@ -700,11 +764,14 @@ def sse_event(line: str) -> Event | None:
         return None
 
     content = ""
+    thinking = ""
     reason = None
     for choice in payload.get("choices", []):
-        content += (choice.get("delta") or {}).get("content") or ""
+        delta = choice.get("delta") or {}
+        content += delta.get("content") or ""
+        thinking += delta.get("reasoning_content") or delta.get("reasoning") or ""
         reason = choice.get("finish_reason") or reason
-    return Event(content, reason)
+    return Event(content, reason, thinking)
 
 
 def native_event(line: str) -> Event | None:
@@ -716,7 +783,9 @@ def native_event(line: str) -> Event | None:
     except json.JSONDecodeError:
         return None
     message = payload.get("message") or {}
-    return Event(message.get("content") or "", payload.get("done_reason"))
+    return Event(
+        message.get("content") or "", payload.get("done_reason"), message.get("thinking") or ""
+    )
 
 
 def _answer(payload: dict[str, Any], *, native: bool) -> str:
@@ -753,7 +822,7 @@ def headers(config: ProviderConfig) -> dict[str, str]:
     return sent
 
 
-def sse(payload: dict[str, str]) -> str:
+def sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 

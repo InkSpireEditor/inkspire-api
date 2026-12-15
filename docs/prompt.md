@@ -678,6 +678,31 @@ hand.
 Writing the header changes the file, so a file committed just after a save can show as changed
 again.
 
+## A chat about a file (api#60)
+
+`POST .../file/{id}/chat` is not a continuation, so it has no prompt of the kind above. The model
+is sent a list of messages: one `system` message the server writes, then the writer's and the
+model's own, as the client holds them. `inkspire_api/chat.py` builds it and
+`LLMService.chat` sends it.
+
+The `system` message is `templates/chat.j2`: a fixed prompt about discussing a novel with the
+writer, then, each only when there is one, the story's synopsis or the notes folder's context
+(the field `PromptContext.synopsis` reads) and the file's header `summary:` (api#65). The file's
+body is not in it. `GET .../chat/context` answers the same message, so the panel can show what
+the model was given. It is rendered again on every request, so a summary written between two
+messages is read by the second.
+
+Nothing is kept on the server. When `num_ctx` is set, the opening message and the conversation
+are measured in characters (`CHARS_PER_TOKEN`) against `num_ctx` less `ANSWER_TOKENS` (1024), and
+the oldest messages are left out, a writer's message with its answer, until they fit. The last
+message is always sent. The first event says how many were left out. With no `num_ctx` the model's
+own window is not known, and nothing is left out.
+
+The model's reasoning is read from `message.thinking` (Ollama) or `delta.reasoning_content` or
+`delta.reasoning` (chat-completions) and streamed as `{"thinking"}` events. It is not stored, so
+the client does not send it back and the model never reads it in a later turn. A generation still
+discards it.
+
 ## Providers that refuse a file's tags
 
 A provider in `config/providers.yaml` may list `refused_tags`. A file whose `ink:meta` carries
